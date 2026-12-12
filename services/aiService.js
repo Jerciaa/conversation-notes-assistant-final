@@ -152,25 +152,49 @@ async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", file
     );
   }
 
-  const makeForm = (mode) => {
+  const cleanMime = String(mimeType || "audio/webm").split(";")[0].trim() || "audio/webm";
+  const cleanFilename =
+    filename && filename.includes(".")
+      ? filename
+      : cleanMime.includes("ogg")
+      ? "turn.ogg"
+      : cleanMime.includes("wav")
+      ? "turn.wav"
+      : "turn.webm";
+
+  const makeForm = (modelName, mode) => {
     const form = new FormData();
-    const blob = new Blob([buffer], { type: mimeType || "audio/webm" });
-    form.append("file", blob, filename || "turn.webm");
-    form.append("model", SARVAM_STT_MODEL);
+    const blob = new Blob([buffer], { type: cleanMime });
+    form.append("file", blob, cleanFilename);
+    form.append("model", modelName);
     if (mode) {
       form.append("mode", mode);
     }
     return form;
   };
 
-  // 1. Primary verbatim/transcribe call with autonomous language detection (no fixed language)
-  const transcribeResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
+  let activeSttModel = SARVAM_STT_MODEL;
+  let transcribeResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
     method: "POST",
     headers: {
       "api-subscription-key": apiKey,
     },
-    body: makeForm("transcribe"),
+    body: makeForm(activeSttModel, "transcribe"),
   });
+
+  if (!transcribeResp.ok && activeSttModel !== "saaras:v3") {
+    const fallbackResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
+      method: "POST",
+      headers: {
+        "api-subscription-key": apiKey,
+      },
+      body: makeForm("saaras:v3", "transcribe"),
+    }).catch(() => null);
+    if (fallbackResp && fallbackResp.ok) {
+      activeSttModel = "saaras:v3";
+      transcribeResp = fallbackResp;
+    }
+  }
 
   if (!transcribeResp.ok) {
     const errBody = await transcribeResp.text().catch(() => "");
@@ -200,7 +224,7 @@ async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", file
       headers: {
         "api-subscription-key": apiKey,
       },
-      body: makeForm("translate"),
+      body: makeForm(activeSttModel, "translate"),
     }).catch(() => null);
 
     if (translateResp && translateResp.ok) {
@@ -286,6 +310,11 @@ async function processConsultationTurn({
     originalText,
     translatedText,
     englishText: englishText || originalText,
+    translations: {
+      [detectedLanguage]: originalText,
+      "en-IN": englishText || originalText,
+      [normalizedTarget]: translatedText,
+    },
     detectedLanguage,
     targetLanguage: normalizedTarget,
     switchedFromLanguage,

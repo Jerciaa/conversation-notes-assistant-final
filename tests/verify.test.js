@@ -176,10 +176,18 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.equal(patLogin.data.user.role, "patient");
   const patientToken = patLogin.data.token;
 
-  // 3. Create new consultation visit for Arjun Menon (PAT-103)
+  // 3. Verify New Consultation patient dropdown matches exact 3 login patients (PAT-101, PAT-102, PAT-103)
   const patientsRes = await api("/api/visits/patients", {}, doctorToken);
+  assert.equal(patientsRes.data.patients.length, 3);
   const arjun = patientsRes.data.patients.find((p) => p.patientCode === "PAT-103");
   assert.ok(arjun);
+
+  // Also verify Arjun Menon starts clean with no pre-existing unapproved call/visit
+  const initialVisitsRes = await api("/api/visits", {}, doctorToken);
+  assert.equal(
+    initialVisitsRes.data.visits.some((v) => v.patientId?.patientCode === "PAT-103"),
+    false
+  );
 
   const created = await api(
     "/api/visits",
@@ -191,7 +199,10 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   );
   assert.equal(created.status, 201);
   const visitId = created.data.visit._id;
+  assert.equal(created.data.visit.doctorConsent, false);
+  assert.equal(created.data.visit.patientConsent, false);
   assert.equal(created.data.visit.consentStatus, "PENDING");
+  assert.equal(created.data.visit.callState.status, "DISCONNECTED");
 
   // 4. Reject audio/text turns while dual consent is PENDING (zero storage)
   const blockedForm = new FormData();
@@ -242,7 +253,16 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   const docPoll = await api(`/api/visits/${visitId}`, {}, doctorToken);
   assert.equal(docPoll.data.visit.callState.status, "CONNECTED");
 
-  // 6. Patient grants dual consent -> Sarvam AI autonomous LID + mid-conversation language switch
+  // 6. Both Doctor and Patient manually grant consent -> consentStatus becomes GRANTED
+  const docGrantRes = await api(
+    `/api/visits/${visitId}/consent`,
+    { method: "POST", body: JSON.stringify({ granted: true }) },
+    doctorToken
+  );
+  assert.equal(docGrantRes.status, 200);
+  assert.equal(docGrantRes.data.visit.doctorConsent, true);
+  assert.equal(docGrantRes.data.visit.consentStatus, "PENDING");
+
   const grantRes = await api(
     `/api/patient-portal/visits/${visitId}/consent`,
     { method: "POST", body: JSON.stringify({ granted: true }) },
@@ -292,6 +312,15 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   // Verify Sarvam AI API headers used api-subscription-key
   assert.ok(sarvamCalls.some((c) => c.url.includes("/speech-to-text")));
   assert.ok(sarvamCalls.every((c) => c.headers["api-subscription-key"] === "test_sarvam_key"));
+
+  // Verify preferred-language translation query for Patient & Doctor portals
+  const taSubRes = await api(
+    `/api/patient-portal/visits/${visitId}?targetLanguage=ta-IN`,
+    {},
+    patientToken
+  );
+  assert.equal(taSubRes.status, 200);
+  assert.equal(taSubRes.data.visit.subtitles[0].targetLanguage, "ta-IN");
 
   // 7. Revoke consent while call stays CONNECTED -> zero-storage purge persists across polls
   const revokeRes = await api(

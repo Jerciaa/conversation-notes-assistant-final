@@ -12,11 +12,13 @@ const {
 const {
   appendTurnToVisit,
   translateVisitSubtitlesForTarget,
+  getIceServersConfig,
   startCallOffer,
   addIceCandidateToVisit,
   endOrDeclineCall,
   buildSoapArchiveText,
 } = require("../services/visitHelpers");
+const { CANONICAL_CODES } = require("../seed/sampleData");
 
 const router = express.Router();
 
@@ -32,9 +34,15 @@ router.get("/languages", (_req, res) => {
   return res.json({ languages: SUPPORTED_LANGUAGES });
 });
 
+router.get("/ice-servers", (_req, res) => {
+  return res.json({ iceServers: getIceServersConfig() });
+});
+
 router.get("/patients", async (_req, res) => {
   try {
-    const patients = await Patient.find().sort({ patientCode: 1 });
+    const patients = await Patient.find({
+      patientCode: { $in: CANONICAL_CODES },
+    }).sort({ patientCode: 1 });
     return res.json({ patients });
   } catch (err) {
     return res.status(500).json({ error: "Failed to load patients." });
@@ -71,9 +79,21 @@ router.post("/", async (req, res) => {
       patientId: patient._id,
       visitType: visitType || "Primary Care Follow-up",
       status: "IN_PROGRESS",
-      doctorConsent: true,
+      doctorConsent: false,
       patientConsent: false,
       consentStatus: "PENDING",
+      callState: {
+        status: "DISCONNECTED",
+        callId: null,
+        initiatedBy: null,
+        offer: null,
+        answer: null,
+        doctorIceCandidates: [],
+        patientIceCandidates: [],
+        endedBy: null,
+        endedAt: null,
+        updatedAt: new Date(),
+      },
     });
 
     await AuditLog.create({
@@ -110,7 +130,7 @@ router.get("/:id", async (req, res) => {
     const plain = visit.toObject();
 
     if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0 && targetLanguage !== "en-IN") {
-      plain.subtitles = await translateVisitSubtitlesForTarget(plain.subtitles, targetLanguage);
+      plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage);
     }
 
     return res.json({ visit: plain });
@@ -287,7 +307,8 @@ router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
       return res.status(400).json({ error: "Audio file buffer is required." });
     }
 
-    const speakerRole = req.body?.speakerRole === "patient" ? "patient" : "doctor";
+    // Doctor portal audio is always labeled strictly as Doctor
+    const speakerRole = "doctor";
     const targetLanguage = req.body?.targetLanguage || "en-IN";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
 
@@ -340,7 +361,8 @@ router.post("/:id/text-turn", async (req, res) => {
     const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
     if (!text) return res.status(400).json({ error: "Text is required." });
 
-    const speakerRole = req.body?.speakerRole === "patient" ? "patient" : "doctor";
+    // Doctor portal audio is always labeled strictly as Doctor
+    const speakerRole = "doctor";
     const targetLanguage = req.body?.targetLanguage || "en-IN";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
 

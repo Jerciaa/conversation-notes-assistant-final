@@ -12,6 +12,7 @@ const subtitleSchema = new mongoose.Schema(
     originalText: { type: String, default: "" },
     translatedText: { type: String, default: "" },
     englishText: { type: String, default: "" },
+    translations: { type: mongoose.Schema.Types.Mixed, default: {} },
     detectedLanguage: { type: String, default: "en-IN" },
     targetLanguage: { type: String, default: "en-IN" },
     switchedFromLanguage: { type: String, default: null },
@@ -55,8 +56,8 @@ const visitSchema = new mongoose.Schema(
       default: "IN_PROGRESS",
     },
 
-    // Dual-consent tracking
-    doctorConsent: { type: Boolean, default: true },
+    // Dual-consent tracking (starts false for both; granted manually during/after call)
+    doctorConsent: { type: Boolean, default: false },
     patientConsent: { type: Boolean, default: false },
     consentStatus: {
       type: String,
@@ -114,8 +115,8 @@ visitSchema.methods.syncConsentStatus = function syncConsentStatus(explicitRevok
     this.consentStatus = "REVOKED";
   } else if (this.doctorConsent && this.patientConsent) {
     this.consentStatus = "GRANTED";
-  } else if (!this.doctorConsent && !this.patientConsent) {
-    this.consentStatus = "REVOKED";
+  } else if (this.consentStatus === "REVOKED" && (this.doctorConsent || this.patientConsent)) {
+    this.consentStatus = "PENDING";
   } else {
     this.consentStatus = "PENDING";
   }

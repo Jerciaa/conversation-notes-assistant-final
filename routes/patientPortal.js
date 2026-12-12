@@ -8,6 +8,7 @@ const { SUPPORTED_LANGUAGES, processConsultationTurn } = require("../services/ai
 const {
   appendTurnToVisit,
   translateVisitSubtitlesForTarget,
+  getIceServersConfig,
   submitCallAnswer,
   addIceCandidateToVisit,
   endOrDeclineCall,
@@ -44,6 +45,10 @@ router.get("/languages", (_req, res) => {
   return res.json({ languages: SUPPORTED_LANGUAGES });
 });
 
+router.get("/ice-servers", (_req, res) => {
+  return res.json({ iceServers: getIceServersConfig() });
+});
+
 router.get("/visits", async (req, res) => {
   try {
     let patientId = req.user.patientId;
@@ -77,7 +82,7 @@ router.get("/visits/:id", async (req, res) => {
     const plain = visit.toObject();
 
     if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0 && targetLanguage !== "en-IN") {
-      plain.subtitles = await translateVisitSubtitlesForTarget(plain.subtitles, targetLanguage);
+      plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage);
     }
 
     return res.json({ visit: plain });

@@ -70,28 +70,81 @@ async function appendTurnToVisit(visit, turn) {
   return visit;
 }
 
-async function translateVisitSubtitlesForTarget(subtitles = [], targetLanguage = "en-IN") {
+async function translateVisitSubtitlesForTarget(visitDoc, targetLanguage = "en-IN") {
+  const subtitles = visitDoc?.subtitles || [];
   if (!Array.isArray(subtitles) || subtitles.length === 0) return [];
+
+  let dirty = false;
   const results = [];
-  for (const sub of subtitles) {
+
+  for (let i = 0; i < subtitles.length; i += 1) {
+    const sub = subtitles[i];
     const plain = typeof sub.toObject === "function" ? sub.toObject() : { ...sub };
+    const cachedMap = plain.translations && typeof plain.translations === "object" ? plain.translations : {};
+
     if (targetLanguage === "en-IN") {
       plain.translatedText = plain.englishText || plain.originalText;
       plain.targetLanguage = "en-IN";
     } else if (plain.detectedLanguage === targetLanguage) {
       plain.translatedText = plain.originalText;
       plain.targetLanguage = targetLanguage;
+    } else if (cachedMap[targetLanguage]) {
+      plain.translatedText = cachedMap[targetLanguage];
+      plain.targetLanguage = targetLanguage;
     } else {
-      plain.translatedText = await translateTextWithSarvam(
+      const translated = await translateTextWithSarvam(
         plain.originalText,
         plain.detectedLanguage,
         targetLanguage
       );
+      plain.translatedText = translated;
       plain.targetLanguage = targetLanguage;
+      plain.translations = { ...cachedMap, [targetLanguage]: translated };
+
+      if (visitDoc.subtitles?.[i]) {
+        visitDoc.subtitles[i].translations = plain.translations;
+        dirty = true;
+      }
     }
     results.push(plain);
   }
+
+  if (dirty && typeof visitDoc.save === "function") {
+    visitDoc.markModified("subtitles");
+    await visitDoc.save().catch(() => {});
+  }
+
   return results;
+}
+
+function getIceServersConfig() {
+  if (process.env.ICE_SERVERS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.ICE_SERVERS_JSON);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    } catch {
+      // fall through to defaults
+    }
+  }
+
+  const servers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
+  ];
+
+  if (process.env.TURN_URL) {
+    servers.push({
+      urls: process.env.TURN_URL,
+      ...(process.env.TURN_USERNAME ? { username: process.env.TURN_USERNAME } : {}),
+      ...(process.env.TURN_CREDENTIAL ? { credential: process.env.TURN_CREDENTIAL } : {}),
+    });
+  }
+
+  return servers;
 }
 
 function createNewCallId() {
@@ -253,6 +306,7 @@ function buildSoapArchiveText(visit) {
 module.exports = {
   appendTurnToVisit,
   translateVisitSubtitlesForTarget,
+  getIceServersConfig,
   startCallOffer,
   submitCallAnswer,
   addIceCandidateToVisit,

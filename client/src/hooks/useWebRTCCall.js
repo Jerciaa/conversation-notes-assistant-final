@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api";
 
-const ICE_CONFIG = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" },
-  ],
-};
+const DEFAULT_ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+];
 
 function generateCallId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -20,23 +20,48 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
   const localStreamRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const activeCallIdRef = useRef(null);
+  const activeVisitIdRef = useRef(null);
+  const isNegotiatingRef = useRef(false);
+  const signalingReadyRef = useRef(false);
+  const outgoingIceQueueRef = useRef([]);
   const appliedAnswerCallIdRef = useRef(null);
   const appliedIceCountRef = useRef(0);
   const pendingIceRef = useRef([]);
   const lastTerminalBannerCallIdRef = useRef(null);
+  const iceServersRef = useRef(DEFAULT_ICE_SERVERS);
 
   const [isMuted, setIsMuted] = useState(false);
   const [peerState, setPeerState] = useState("IDLE");
   const [hasLocalCall, setHasLocalCall] = useState(false);
+  const [remoteStreamReady, setRemoteStreamReady] = useState(false);
+  const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
+  const [localStream, setLocalStream] = useState(null);
 
   const basePath = role === "doctor" ? "/api/visits" : "/api/patient-portal/visits";
+  const iceEndpoint =
+    role === "doctor" ? "/api/visits/ice-servers" : "/api/patient-portal/ice-servers";
+
+  useEffect(() => {
+    apiRequest(iceEndpoint)
+      .then((res) => {
+        if (Array.isArray(res?.iceServers) && res.iceServers.length > 0) {
+          iceServersRef.current = res.iceServers;
+        }
+      })
+      .catch(() => {});
+  }, [iceEndpoint]);
 
   const cleanupLocalMediaAndPeer = useCallback(() => {
+    isNegotiatingRef.current = false;
+    signalingReadyRef.current = false;
+    outgoingIceQueueRef.current = [];
+
     if (pcRef.current) {
       try {
         pcRef.current.onicecandidate = null;
         pcRef.current.ontrack = null;
         pcRef.current.oniceconnectionstatechange = null;
+        pcRef.current.onconnectionstatechange = null;
         pcRef.current.close();
       } catch {
         // ignore close error
@@ -60,11 +85,15 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
     }
 
     activeCallIdRef.current = null;
+    activeVisitIdRef.current = null;
     appliedAnswerCallIdRef.current = null;
     appliedIceCountRef.current = 0;
     pendingIceRef.current = [];
+    setLocalStream(null);
     setIsMuted(false);
     setHasLocalCall(false);
+    setRemoteStreamReady(false);
+    setAudioPlaybackBlocked(false);
     setPeerState("IDLE");
   }, []);
 
@@ -74,7 +103,38 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
     };
   }, [cleanupLocalMediaAndPeer]);
 
-  const flushPendingIce = useCallback(async (pc) => {
+  const retryPlayRemoteAudio = useCallback(async () => {
+    const audioEl = remoteAudioRef.current;
+    if (!audioEl) return;
+    try {
+      audioEl.muted = false;
+      audioEl.volume = 1;
+      await audioEl.play();
+      setAudioPlaybackBlocked(false);
+    } catch {
+      setAudioPlaybackBlocked(true);
+    }
+  }, []);
+
+  const flushOutgoingIce = useCallback(
+    async (visitId, callId) => {
+      if (!signalingReadyRef.current || activeCallIdRef.current !== callId) return;
+      while (outgoingIceQueueRef.current.length > 0) {
+        const candidate = outgoingIceQueueRef.current.shift();
+        try {
+          await apiRequest(`${basePath}/${visitId}/call/ice-candidate`, {
+            method: "POST",
+            body: JSON.stringify({ callId, candidate }),
+          });
+        } catch {
+          // ignore transient ICE send error
+        }
+      }
+    },
+    [basePath]
+  );
+
+  const flushPendingRemoteIce = useCallback(async (pc) => {
     if (!pc || !pc.remoteDescription) return;
     while (pendingIceRef.current.length > 0) {
       const candidate = pendingIceRef.current.shift();
@@ -89,7 +149,13 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
   const createPeerConnection = useCallback(
     async (visitId, callId) => {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error("Browser microphone access (getUserMedia) is unavailable.");
+        throw new Error("Microphone access requires HTTPS or localhost.");
+      }
+
+      // Prime audio element synchronously while inside user click gesture
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.muted = false;
+        remoteAudioRef.current.volume = 1;
       }
 
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -102,45 +168,74 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
       });
 
       localStreamRef.current = stream;
-      const pc = new RTCPeerConnection(ICE_CONFIG);
+      setLocalStream(stream);
+
+      const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
       pcRef.current = pc;
       activeCallIdRef.current = callId;
+      activeVisitIdRef.current = visitId;
       appliedIceCountRef.current = 0;
       pendingIceRef.current = [];
+      outgoingIceQueueRef.current = [];
+      signalingReadyRef.current = false;
       setHasLocalCall(true);
 
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      stream.getAudioTracks().forEach((track) => {
+        track.enabled = true;
+        pc.addTrack(track, stream);
+      });
 
       pc.ontrack = (event) => {
-        if (remoteAudioRef.current) {
-          const [remoteStream] = event.streams;
-          remoteAudioRef.current.srcObject = remoteStream || new MediaStream([event.track]);
-          remoteAudioRef.current.play().catch(() => {});
-        }
+        const audioEl = remoteAudioRef.current;
+        if (!audioEl) return;
+        const streamToPlay =
+          event.streams && event.streams[0]
+            ? event.streams[0]
+            : new MediaStream([event.track]);
+        audioEl.srcObject = streamToPlay;
+        audioEl.muted = false;
+        audioEl.volume = 1;
+        setRemoteStreamReady(true);
+        audioEl
+          .play()
+          .then(() => setAudioPlaybackBlocked(false))
+          .catch(() => setAudioPlaybackBlocked(true));
       };
 
       pc.onicecandidate = (event) => {
         if (!event.candidate || activeCallIdRef.current !== callId) return;
-        apiRequest(`${basePath}/${visitId}/call/ice-candidate`, {
-          method: "POST",
-          body: JSON.stringify({
-            callId,
-            candidate: event.candidate.toJSON ? event.candidate.toJSON() : event.candidate,
-          }),
-        }).catch(() => {});
-      };
-
-      pc.oniceconnectionstatechange = () => {
-        const state = pc.iceConnectionState;
-        if (state === "connected" || state === "completed") {
-          setPeerState("CONNECTED");
-        } else if (state === "checking") {
-          setPeerState("CONNECTING");
-        } else if (state === "failed") {
-          setPeerState("FAILED");
-          onCallError?.("WebRTC audio connection failed. Check network/STUN connectivity.");
+        const candObj = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
+        if (signalingReadyRef.current) {
+          apiRequest(`${basePath}/${visitId}/call/ice-candidate`, {
+            method: "POST",
+            body: JSON.stringify({ callId, candidate: candObj }),
+          }).catch(() => {});
+        } else {
+          outgoingIceQueueRef.current.push(candObj);
         }
       };
+
+      const handleStateChange = () => {
+        const iceState = pc.iceConnectionState;
+        const connState = pc.connectionState;
+        if (
+          iceState === "connected" ||
+          iceState === "completed" ||
+          connState === "connected"
+        ) {
+          setPeerState("CONNECTED");
+        } else if (iceState === "checking" || connState === "connecting") {
+          setPeerState("CONNECTING");
+        } else if (iceState === "failed" || connState === "failed") {
+          setPeerState("FAILED");
+          onCallError?.(
+            "WebRTC peer connection failed across networks. Ensure microphone permission is granted or configure TURN credentials."
+          );
+        }
+      };
+
+      pc.oniceconnectionstatechange = handleStateChange;
+      pc.onconnectionstatechange = handleStateChange;
 
       return pc;
     },
@@ -152,6 +247,7 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
       if (!visitId) return;
       try {
         cleanupLocalMediaAndPeer();
+        isNegotiatingRef.current = true;
         const callId = generateCallId();
         setPeerState("RINGING");
         onCallNotice?.("Calling patient portal...");
@@ -168,13 +264,24 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
           }),
         });
 
+        signalingReadyRef.current = true;
+        isNegotiatingRef.current = false;
+        await flushOutgoingIce(visitId, callId);
         onRefreshVisit?.();
       } catch (err) {
         cleanupLocalMediaAndPeer();
         onCallError?.(err.message || "Unable to start WebRTC call.");
       }
     },
-    [basePath, cleanupLocalMediaAndPeer, createPeerConnection, onCallError, onCallNotice, onRefreshVisit]
+    [
+      basePath,
+      cleanupLocalMediaAndPeer,
+      createPeerConnection,
+      flushOutgoingIce,
+      onCallError,
+      onCallNotice,
+      onRefreshVisit,
+    ]
   );
 
   const answerCall = useCallback(
@@ -187,25 +294,26 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
 
       try {
         cleanupLocalMediaAndPeer();
+        isNegotiatingRef.current = true;
         const callId = callState.callId;
         setPeerState("CONNECTING");
-        onCallNotice?.("Connecting two-way voice audio...");
+        onCallNotice?.("Answering call and connecting two-way audio...");
 
         const pc = await createPeerConnection(visit._id, callId);
         await pc.setRemoteDescription(new RTCSessionDescription(callState.offer));
-
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
 
         const initialCandidates = callState.doctorIceCandidates || [];
         for (const cand of initialCandidates) {
           try {
             await pc.addIceCandidate(new RTCIceCandidate(cand));
           } catch {
-            // ignore duplicate/invalid candidate
+            // ignore candidate warning
           }
         }
         appliedIceCountRef.current = initialCandidates.length;
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
 
         await apiRequest(`${basePath}/${visit._id}/call/answer`, {
           method: "POST",
@@ -215,6 +323,9 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
           }),
         });
 
+        signalingReadyRef.current = true;
+        isNegotiatingRef.current = false;
+        await flushOutgoingIce(visit._id, callId);
         setPeerState("CONNECTED");
         onCallNotice?.("Two-way voice call connected.");
         onRefreshVisit?.();
@@ -223,7 +334,15 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
         onCallError?.(err.message || "Failed to answer WebRTC call.");
       }
     },
-    [basePath, cleanupLocalMediaAndPeer, createPeerConnection, onCallError, onCallNotice, onRefreshVisit]
+    [
+      basePath,
+      cleanupLocalMediaAndPeer,
+      createPeerConnection,
+      flushOutgoingIce,
+      onCallError,
+      onCallNotice,
+      onRefreshVisit,
+    ]
   );
 
   const hangUp = useCallback(
@@ -283,12 +402,20 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
       const callState = visit?.callState;
       if (!callState) return;
 
+      // Never let stale in-flight polls kill a handshake currently in progress
+      if (isNegotiatingRef.current) return;
+
       if (
         callState.status === "ENDED" ||
         callState.status === "DECLINED" ||
         callState.status === "DISCONNECTED"
       ) {
-        if (pcRef.current || localStreamRef.current || activeCallIdRef.current) {
+        const sameCall =
+          !callState.callId ||
+          !activeCallIdRef.current ||
+          callState.callId === activeCallIdRef.current;
+
+        if (sameCall && (pcRef.current || localStreamRef.current || activeCallIdRef.current)) {
           cleanupLocalMediaAndPeer();
         }
         if (
@@ -320,7 +447,7 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
         try {
           appliedAnswerCallIdRef.current = callState.callId;
           await pc.setRemoteDescription(new RTCSessionDescription(callState.answer));
-          await flushPendingIce(pc);
+          await flushPendingRemoteIce(pc);
           setPeerState("CONNECTED");
           onCallNotice?.("Two-way voice call connected.");
         } catch (err) {
@@ -350,14 +477,18 @@ export function useWebRTCCall({ role, onCallNotice, onCallError, onRefreshVisit 
         }
       }
     },
-    [cleanupLocalMediaAndPeer, flushPendingIce, onCallNotice, role]
+    [cleanupLocalMediaAndPeer, flushPendingRemoteIce, onCallNotice, role]
   );
 
   return {
     remoteAudioRef,
+    localStream,
     isMuted,
     peerState,
     hasLocalCall,
+    remoteStreamReady,
+    audioPlaybackBlocked,
+    retryPlayRemoteAudio,
     initiateCall,
     answerCall,
     hangUp,

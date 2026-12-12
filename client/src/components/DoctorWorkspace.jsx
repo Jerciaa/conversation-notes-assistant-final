@@ -16,10 +16,11 @@ import {
   Trash2,
   Upload,
   Users,
+  Volume2,
 } from "lucide-react";
-
 import { apiRequest, downloadDoctorSoapArchive } from "../api";
 import { useWebRTCCall } from "../hooks/useWebRTCCall";
+import { useAutoSpeechCapture } from "../hooks/useAutoSpeechCapture";
 
 const VISIT_TYPES = [
   "Primary Care Follow-up",
@@ -54,12 +55,12 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
   const [targetLanguage, setTargetLanguage] = useState("en-IN");
   const [displayMode, setDisplayMode] = useState("both");
+  const [autoCaptionsEnabled, setAutoCaptionsEnabled] = useState(true);
 
   const [notice, setNotice] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [loadingAction, setLoadingAction] = useState(false);
 
-  // SOAP draft editor state synced from activeVisit
   const [soapFields, setSoapFields] = useState({
     subjective: "",
     objective: "",
@@ -68,18 +69,14 @@ export default function DoctorWorkspace({ user, onLogout }) {
     patientSummary: "",
   });
 
-  // Live Mic Capture (Sarvam AI turn recording)
+  // Manual single-turn Mic Capture (when not using auto call captions)
   const [isCapturingMic, setIsCapturingMic] = useState(false);
   const micRecorderRef = useRef(null);
   const micStreamRef = useRef(null);
   const micChunksRef = useRef([]);
   const fileInputRef = useRef(null);
-
-  // Quick text-turn input for multilingual Sarvam testing
   const [turnText, setTurnText] = useState("");
-  const [turnSpeaker, setTurnSpeaker] = useState("doctor");
 
-  // Audit & Metrics state
   const [auditData, setAuditData] = useState({ logs: [], metrics: null });
 
   const loadSelectedVisit = useCallback(
@@ -141,8 +138,12 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
   const {
     remoteAudioRef,
+    localStream,
     isMuted,
     peerState,
+    remoteStreamReady,
+    audioPlaybackBlocked,
+    retryPlayRemoteAudio,
     initiateCall,
     hangUp,
     toggleMute,
@@ -159,35 +160,64 @@ export default function DoctorWorkspace({ user, onLogout }) {
     },
   });
 
-  // Poll selected visit & sync WebRTC signaling
-  useEffect(() => {
-    if (!selectedVisitId) return;
-    loadSelectedVisit(selectedVisitId);
+  const callStatus = activeVisit?.callState?.status || "DISCONNECTED";
+  const isCallActive = callStatus === "RINGING" || callStatus === "CONNECTED";
 
+  const { isListening: isAutoListening, isUploading: isAutoUploading, speechLevel } =
+    useAutoSpeechCapture({
+      enabled:
+        autoCaptionsEnabled &&
+        callStatus === "CONNECTED" &&
+        activeVisit?.consentStatus === "GRANTED" &&
+        !isCapturingMic,
+      visitId: activeVisit?._id,
+      role: "doctor",
+      targetLanguage,
+      sharedStream: localStream,
+      isMuted,
+      onTurnProcessed: (res) => {
+        if (res?.visit) setActiveVisit(res.visit);
+        if (res?.turn?.switchedFromLanguage) {
+          setNotice(
+            `Sarvam AI detected language switch: ${res.turn.switchedFromLanguage} -> ${res.turn.detectedLanguage}`
+          );
+        }
+      },
+      onError: (msg) => setErrorMsg(msg),
+    });
+
+  // Poll visits & active visit every 1.2s for responsive WebRTC signaling & live subtitles
+  useEffect(() => {
     const timer = setInterval(async () => {
       try {
-        const [visitRes, listRes] = await Promise.all([
-          apiRequest(
-            `/api/visits/${selectedVisitId}?targetLanguage=${encodeURIComponent(targetLanguage)}`
-          ),
-          apiRequest("/api/visits"),
-        ]);
-        if (visitRes?.visit) {
-          setActiveVisit(visitRes.visit);
-          syncFromPolledVisit(visitRes.visit);
-        }
+        const listRes = await apiRequest("/api/visits");
         if (listRes?.visits) {
           setVisits(listRes.visits);
+        }
+        if (selectedVisitId) {
+          const visitRes = await apiRequest(
+            `/api/visits/${selectedVisitId}?targetLanguage=${encodeURIComponent(targetLanguage)}`
+          );
+          if (visitRes?.visit) {
+            setActiveVisit(visitRes.visit);
+            syncFromPolledVisit(visitRes.visit);
+          }
         }
       } catch {
         // ignore transient poll hiccup
       }
-    }, 1500);
+    }, 1200);
 
     return () => clearInterval(timer);
-  }, [selectedVisitId, targetLanguage, loadSelectedVisit, syncFromPolledVisit]);
+  }, [selectedVisitId, targetLanguage, syncFromPolledVisit]);
 
-  // Keep SOAP form aligned when switching visits or when consent purges data
+  useEffect(() => {
+    if (selectedVisitId) {
+      loadSelectedVisit(selectedVisitId);
+    }
+  }, [selectedVisitId, targetLanguage, loadSelectedVisit]);
+
+  // Keep English SOAP draft editor synced with activeVisit and cleared on consent purge
   useEffect(() => {
     if (!activeVisit) {
       setSoapFields({ subjective: "", objective: "", assessment: "", plan: "", patientSummary: "" });
@@ -242,7 +272,9 @@ export default function DoctorWorkspace({ user, onLogout }) {
       await loadInitialData();
       setSelectedVisitId(res.visit._id);
       setActiveVisit(res.visit);
-      setNotice("New visit session started. Awaiting dual consent before recording speech.");
+      setNotice(
+        "New visit session created. Click 'Call' to ring the patient, then grant dual consent to start Sarvam AI live notes & English SOAP."
+      );
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -263,8 +295,10 @@ export default function DoctorWorkspace({ user, onLogout }) {
       setActiveVisit(res.visit);
       setNotice(
         nextGrant
-          ? "Doctor consent granted."
-          : "Doctor consent revoked. Unapproved transcripts, subtitles, and SOAP drafts purged (zero storage)."
+          ? res.visit.consentStatus === "GRANTED"
+            ? "Dual consent GRANTED. Sarvam AI live subtitles and English SOAP note recording are now active."
+            : "Doctor consent granted. Waiting for patient consent on Patient Portal."
+          : "Doctor consent revoked. All unapproved notes, subtitles, and SOAP drafts vanished (zero storage); active call stays connected."
       );
       loadInitialData();
     } catch (err) {
@@ -299,16 +333,13 @@ export default function DoctorWorkspace({ user, onLogout }) {
     try {
       const formData = new FormData();
       formData.append("audio", blob, filename);
-      formData.append("speakerRole", "doctor");
       formData.append("targetLanguage", targetLanguage);
 
       const res = await apiRequest(`/api/visits/${activeVisit._id}/audio-turn`, {
         method: "POST",
         body: formData,
       });
-      if (res?.visit) {
-        setActiveVisit(res.visit);
-      }
+      if (res?.visit) setActiveVisit(res.visit);
       if (res?.turn?.switchedFromLanguage) {
         setNotice(
           `Sarvam AI detected language switch: ${res.turn.switchedFromLanguage} -> ${res.turn.detectedLanguage}`
@@ -336,7 +367,9 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
     try {
       setErrorMsg("");
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = localStream
+        ? new MediaStream([localStream.getAudioTracks()[0].clone()])
+        : await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = stream;
       micChunksRef.current = [];
 
@@ -344,13 +377,13 @@ export default function DoctorWorkspace({ user, onLogout }) {
       micRecorderRef.current = recorder;
 
       recorder.ondataavailable = (evt) => {
-        if (evt.data && evt.data.size > 0) {
-          micChunksRef.current.push(evt.data);
-        }
+        if (evt.data && evt.data.size > 0) micChunksRef.current.push(evt.data);
       };
 
       recorder.onstop = async () => {
-        const blob = new Blob(micChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        const blob = new Blob(micChunksRef.current, {
+          type: (recorder.mimeType || "audio/webm").split(";")[0],
+        });
         micChunksRef.current = [];
         if (micStreamRef.current) {
           micStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -363,7 +396,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
       recorder.start();
       setIsCapturingMic(true);
-      setNotice("Recording live microphone turn... Click again to send to Sarvam AI.");
+      setNotice("Recording Doctor voice turn... Click again to send to Sarvam AI.");
     } catch (err) {
       setErrorMsg(err.message || "Microphone access denied.");
     }
@@ -386,7 +419,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
         method: "POST",
         body: JSON.stringify({
           text: turnText.trim(),
-          speakerRole: turnSpeaker,
+          speakerRole: "doctor",
           targetLanguage,
         }),
       });
@@ -461,13 +494,15 @@ export default function DoctorWorkspace({ user, onLogout }) {
     return "pill pill-purple";
   };
 
-  const callStatus = activeVisit?.callState?.status || "DISCONNECTED";
-  const isCallActive = callStatus === "RINGING" || callStatus === "CONNECTED";
-
   return (
     <div>
-      {/* Hidden audio element for two-way WebRTC voice playback */}
-      <audio ref={remoteAudioRef} autoPlay playsInline style={{ display: "none" }} />
+      {/* Keep audio element mounted & non-hidden so browsers allow WebRTC remote playback */}
+      <audio
+        ref={remoteAudioRef}
+        autoPlay
+        playsInline
+        style={{ position: "fixed", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
+      />
 
       <header className="topbar">
         <div className="topbar-brand">
@@ -552,7 +587,6 @@ export default function DoctorWorkspace({ user, onLogout }) {
         </main>
       ) : (
         <main className="workspace-shell">
-          {/* Left Sidebar */}
           <aside className="sidebar-stack">
             <section className="card">
               <h2 className="card-title" style={{ marginBottom: 14 }}>
@@ -561,7 +595,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
               <div style={{ marginBottom: 12 }}>
                 <label className="field-label" htmlFor="patient-select">
-                  Patient
+                  Patient (Synced with Login Directory)
                 </label>
                 <select
                   id="patient-select"
@@ -619,45 +653,59 @@ export default function DoctorWorkspace({ user, onLogout }) {
               </div>
 
               <div className="visit-list">
-                {visits.map((v) => (
-                  <button
-                    key={v._id}
-                    type="button"
-                    className={`visit-item ${v._id === selectedVisitId ? "active" : ""}`}
-                    onClick={() => {
-                      setSelectedVisitId(v._id);
-                      setErrorMsg("");
-                    }}
-                  >
-                    <div className="visit-item-top">
-                      <span className="visit-item-name">
-                        {v.patientId?.name || "Patient"}
-                      </span>
-                      <span className={statusPillClass(v.status)}>{v.status}</span>
-                    </div>
-                    <div className="visit-item-meta">
-                      {v.visitType} · Dual Consent: {v.consentStatus}
-                    </div>
-                  </button>
-                ))}
+                {visits.length === 0 ? (
+                  <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
+                    No visits yet. Select a patient above and click Start Visit Session.
+                  </p>
+                ) : (
+                  visits.map((v) => (
+                    <button
+                      key={v._id}
+                      type="button"
+                      className={`visit-item ${v._id === selectedVisitId ? "active" : ""}`}
+                      onClick={() => {
+                        setSelectedVisitId(v._id);
+                        setErrorMsg("");
+                      }}
+                    >
+                      <div className="visit-item-top">
+                        <span className="visit-item-name">
+                          {v.patientId?.name || "Patient"}
+                        </span>
+                        <span className={statusPillClass(v.status)}>{v.status}</span>
+                      </div>
+                      <div className="visit-item-meta">
+                        {v.visitType} · Dual Consent: {v.consentStatus}
+                      </div>
+                    </button>
+                  ))
+                )}
               </div>
             </section>
           </aside>
 
-          {/* Right Main Consultation Panel */}
           <section className="main-stack">
             {notice && <div className="banner banner-purple">{notice}</div>}
             {errorMsg && <div className="banner banner-error">{errorMsg}</div>}
 
+            {audioPlaybackBlocked && (
+              <div className="banner banner-error" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <span>Browser blocked remote patient audio autoplay. Click to hear voice:</span>
+                <button type="button" className="btn btn-primary btn-sm" onClick={retryPlayRemoteAudio}>
+                  <Volume2 size={14} /> Enable Patient Audio
+                </button>
+              </div>
+            )}
+
             {!activeVisit ? (
               <div className="card">
                 <p style={{ margin: 0, color: "var(--text-secondary)" }}>
-                  Select a visit from Recent Visits or start a new consultation session.
+                  Select a patient on the left and click <strong>Start Visit Session</strong> to
+                  begin a consultation.
                 </p>
               </div>
             ) : (
               <>
-                {/* Visit Header & Call / Consent Controls */}
                 <div className="card">
                   <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
                     {activeVisit.patientId?.name || "Patient"} (PT)
@@ -674,21 +722,28 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       }`}
                     >
                       Call: {callStatus}
-                      {peerState === "CONNECTED" ? " (LIVE AUDIO)" : ""}
+                      {peerState === "CONNECTED" && remoteStreamReady ? " · TWO-WAY VOICE LIVE" : ""}
                     </span>
                     <span
                       className={`pill ${
-                        activeVisit.doctorConsent ? "pill-purple" : "pill-red"
+                        activeVisit.doctorConsent ? "pill-green" : "pill-amber"
                       }`}
                     >
-                      Doctor Consent: {activeVisit.doctorConsent ? "GRANTED" : "REVOKED"}
+                      Doctor Consent: {activeVisit.doctorConsent ? "GRANTED" : "NOT GRANTED"}
                     </span>
                     <span
                       className={`pill ${
-                        activeVisit.patientConsent ? "pill-green" : "pill-purple"
+                        activeVisit.patientConsent ? "pill-green" : "pill-amber"
                       }`}
                     >
                       Patient Consent: {activeVisit.patientConsent ? "GRANTED" : "PENDING"}
+                    </span>
+                    <span
+                      className={`pill ${
+                        activeVisit.consentStatus === "GRANTED" ? "pill-green" : "pill-purple"
+                      }`}
+                    >
+                      Dual Consent: {activeVisit.consentStatus}
                     </span>
                     <span className="pill pill-purple">SOAP Storage: ZERO STORAGE</span>
                     <span className={statusPillClass(activeVisit.status)}>
@@ -705,10 +760,10 @@ export default function DoctorWorkspace({ user, onLogout }) {
                     {!isCallActive ? (
                       <button
                         type="button"
-                        className="btn btn-outline-purple"
+                        className="btn btn-primary"
                         onClick={() => initiateCall(activeVisit._id)}
                       >
-                        <Phone size={15} /> Call
+                        <Phone size={15} /> Call Patient
                       </button>
                     ) : (
                       <>
@@ -734,7 +789,9 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
                     <button
                       type="button"
-                      className="btn btn-outline"
+                      className={`btn ${
+                        activeVisit.doctorConsent ? "btn-outline" : "btn-outline-purple"
+                      }`}
                       onClick={handleToggleConsent}
                       disabled={loadingAction}
                     >
@@ -744,7 +801,10 @@ export default function DoctorWorkspace({ user, onLogout }) {
                         </>
                       ) : (
                         <>
-                          <ShieldCheck size={15} /> Re-Consent (Grant)
+                          <ShieldCheck size={15} />{" "}
+                          {activeVisit.consentStatus === "REVOKED"
+                            ? "Re-Consent (Grant)"
+                            : "Grant Consent"}
                         </>
                       )}
                     </button>
@@ -766,22 +826,36 @@ export default function DoctorWorkspace({ user, onLogout }) {
                     <h3 className="card-title">
                       <Languages size={17} color="#6d28d9" />
                       <span className="live-badge">Live</span>
-                      Bidirectional Subtitles (Doctor &amp; Patient)
+                      Doctor Preferred-Language Subtitles
                     </h3>
-                    <span className="pill pill-purple">Sarvam AI Autonomous LID</span>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      {isAutoListening && (
+                        <span className="pill pill-green">
+                          Auto Sarvam Captions ON · Mic {speechLevel}%
+                          {isAutoUploading ? " · Processing..." : ""}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => setAutoCaptionsEnabled((v) => !v)}
+                      >
+                        Auto Subtitles: {autoCaptionsEnabled ? "ON" : "OFF"}
+                      </button>
+                    </div>
                   </div>
 
                   <div className="subtitle-controls">
                     <select
                       className="select-control"
-                      style={{ width: "auto", minWidth: 210 }}
+                      style={{ width: "auto", minWidth: 220 }}
                       value={targetLanguage}
                       onChange={(e) => setTargetLanguage(e.target.value)}
-                      aria-label="Subtitle target language"
+                      aria-label="Doctor subtitle preferred language"
                     >
                       {LANGUAGES.map((l) => (
                         <option key={l.code} value={l.code}>
-                          Translate to: {l.label}
+                          Doctor Subtitle Language: {l.label}
                         </option>
                       ))}
                     </select>
@@ -805,7 +879,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       disabled={activeVisit.consentStatus !== "GRANTED"}
                     >
                       <Mic size={15} />
-                      {isCapturingMic ? "Stop & Send Turn" : "Live Mic Capture"}
+                      {isCapturingMic ? "Stop & Send Turn" : "Record Single Turn"}
                     </button>
 
                     <button
@@ -827,17 +901,19 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
                   {activeVisit.consentStatus !== "GRANTED" ? (
                     <div className="subtitle-box" style={{ color: "var(--text-secondary)", fontSize: 13 }}>
-                      Consent is off: zero transcript or SOAP data is stored while consent is
-                      pending or revoked.
+                      Consent is {activeVisit.consentStatus.toLowerCase()}: zero transcript or SOAP
+                      data is stored. Connect the call and grant both Doctor &amp; Patient consent to
+                      start Sarvam AI live subtitles and English SOAP generation.
                     </div>
                   ) : (
                     <>
                       <div className="subtitle-box">
                         {(activeVisit.subtitles || []).length === 0 ? (
                           <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
-                            Dual consent active. Capture live microphone audio, upload audio, or
-                            send a turn below—Sarvam AI will detect the spoken language autonomously
-                            on every turn.
+                            Dual consent granted. Speak into your microphone (Doctor portal turns are
+                            labeled <strong>Doctor:</strong> and Patient portal turns are labeled{" "}
+                            <strong>Patient:</strong>)—Sarvam AI detects spoken languages
+                            automatically and translates live into your selected language.
                           </div>
                         ) : (
                           (activeVisit.subtitles || []).map((sub) => (
@@ -848,7 +924,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                                 </span>
                                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                                   <span className="pill pill-purple">
-                                    Detected: {sub.detectedLanguage}
+                                    Spoken: {sub.detectedLanguage}
                                   </span>
                                   {sub.switchedFromLanguage && (
                                     <span className="pill pill-amber">
@@ -866,7 +942,8 @@ export default function DoctorWorkspace({ user, onLogout }) {
                                 <div
                                   style={{
                                     fontSize: 13,
-                                    color: "var(--text-secondary)",
+                                    color: "var(--purple-700)",
+                                    fontWeight: 500,
                                     marginTop: displayMode === "both" ? 4 : 0,
                                   }}
                                 >
@@ -882,20 +959,11 @@ export default function DoctorWorkspace({ user, onLogout }) {
                         onSubmit={handleSendTextTurn}
                         style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}
                       >
-                        <select
-                          className="select-control"
-                          style={{ width: 130 }}
-                          value={turnSpeaker}
-                          onChange={(e) => setTurnSpeaker(e.target.value)}
-                        >
-                          <option value="doctor">Doctor</option>
-                          <option value="patient">Patient</option>
-                        </select>
                         <input
                           type="text"
                           className="input-control"
                           style={{ flex: 1, minWidth: 220 }}
-                          placeholder="Type multilingual turn to test Sarvam AI LID & dynamic switch..."
+                          placeholder="Optional: type a Doctor message in any language (labeled Doctor:)..."
                           value={turnText}
                           onChange={(e) => setTurnText(e.target.value)}
                         />
@@ -904,19 +972,19 @@ export default function DoctorWorkspace({ user, onLogout }) {
                           className="btn btn-primary"
                           disabled={loadingAction || !turnText.trim()}
                         >
-                          <Send size={14} /> Send Turn
+                          <Send size={14} /> Send as Doctor
                         </button>
                       </form>
                     </>
                   )}
                 </div>
 
-                {/* Role-Labeled Dialogue Summary (Read-Only) */}
+                {/* Role-Labeled Dialogue Summary (Strictly English Only, Read-Only) */}
                 <div className="card">
                   <div className="card-title-row">
                     <h3 className="card-title">
                       <FileText size={17} color="#6d28d9" />
-                      Role-Labeled Dialogue Summary (Read-Only Record)
+                      Role-Labeled Dialogue Summary (English Only · Read-Only)
                     </h3>
                     <span className="pill pill-purple">Non-Editable</span>
                   </div>
@@ -933,7 +1001,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                   <div className="card-title-row">
                     <h3 className="card-title">
                       <CheckCircle2 size={17} color="#6d28d9" />
-                      English Clinical SOAP Note
+                      English Clinical SOAP Note (Strictly English)
                     </h3>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <button
