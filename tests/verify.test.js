@@ -42,6 +42,7 @@ function installSarvamFetchMock() {
       let language_code = "en-IN";
       if (/[\u0900-\u097F]/.test(txt)) language_code = "hi-IN";
       else if (/[\u0B80-\u0BFF]/.test(txt)) language_code = "ta-IN";
+      else if (/[\u0D00-\u0D7F]/.test(txt)) language_code = "ml-IN";
       return new Response(
         JSON.stringify({ request_id: "sarvam-lid-1", language_code }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -51,11 +52,20 @@ function installSarvamFetchMock() {
     if (urlStr.endsWith("/translate")) {
       const body = JSON.parse(init.body || "{}");
       const input = body.input || "";
+      const target = body.target_language_code || "en-IN";
       let translated_text = input;
-      if (input.includes("बुखार")) {
+      if (target === "ta-IN") {
+        translated_text = "இன்று உங்களுக்கு என்ன பிரச்சனை? (Tamil)";
+      } else if (target === "hi-IN") {
+        translated_text = "आज आपको क्या तकलीफ है? (Hindi)";
+      } else if (target === "ml-IN") {
+        translated_text = "ഇന്ന് നിങ്ങൾക്ക് എന്താണ് ബുദ്ധിമുട്ട്? (Malayalam)";
+      } else if (input.includes("बुखार")) {
         translated_text = "I have had a fever for two days.";
       } else if (/[\u0B80-\u0BFF]/.test(input)) {
         translated_text = "I also have mild body ache since yesterday.";
+      } else if (/[\u0D00-\u0D7F]/.test(input)) {
+        translated_text = "I also feel tired since morning.";
       }
       return new Response(
         JSON.stringify({
@@ -313,14 +323,43 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.ok(sarvamCalls.some((c) => c.url.includes("/speech-to-text")));
   assert.ok(sarvamCalls.every((c) => c.headers["api-subscription-key"] === "test_sarvam_key"));
 
-  // Verify preferred-language translation query for Patient & Doctor portals
-  const taSubRes = await api(
-    `/api/patient-portal/visits/${visitId}?targetLanguage=ta-IN`,
-    {},
-    patientToken
-  );
+  // Verify bilingual Q&A translation:
+  // - English turn (subtitles[0]) MUST translate into Tamil (ta-IN) when ta-IN pair is requested (never English->English)
+  // - Tamil turn (subtitles[2]) MUST translate into English (en-IN) even when ta-IN pair is selected (never Tamil->Tamil)
+  const [taSubRes, concurrentDoc, concurrentPat] = await Promise.all([
+    api(`/api/patient-portal/visits/${visitId}?targetLanguage=ta-IN`, {}, patientToken),
+    api(
+      `/api/visits/${visitId}/text-turn`,
+      { method: "POST", body: JSON.stringify({ text: "Please stay hydrated.", speakerRole: "doctor" }) },
+      doctorToken
+    ),
+    api(
+      `/api/patient-portal/visits/${visitId}/text-turn`,
+      { method: "POST", body: JSON.stringify({ text: "രാവിലെ മുതൽ ക്ഷീണമുണ്ട്." }) },
+      patientToken
+    ),
+  ]);
   assert.equal(taSubRes.status, 200);
+  assert.equal(taSubRes.data.visit.subtitles[0].detectedLanguage, "en-IN");
   assert.equal(taSubRes.data.visit.subtitles[0].targetLanguage, "ta-IN");
+  assert.match(taSubRes.data.visit.subtitles[0].translatedText, /Tamil/);
+  assert.equal(taSubRes.data.visit.subtitles[2].detectedLanguage, "ta-IN");
+  assert.equal(taSubRes.data.visit.subtitles[2].targetLanguage, "en-IN");
+  assert.equal(
+    taSubRes.data.visit.subtitles[2].translatedText,
+    "I also have mild body ache since yesterday."
+  );
+
+  assert.equal(concurrentDoc.status, 200);
+  assert.equal(concurrentPat.status, 200);
+  assert.equal(concurrentPat.data.turn.detectedLanguage, "ml-IN");
+  assert.equal(concurrentPat.data.turn.targetLanguage, "en-IN");
+
+  // Auto-bilingual mode pairs English with the latest detected Indian language (ml-IN)
+  const autoSubRes = await api(`/api/visits/${visitId}?targetLanguage=auto`, {}, doctorToken);
+  assert.equal(autoSubRes.data.visit.subtitles.length, 5);
+  assert.equal(autoSubRes.data.visit.subtitles[0].targetLanguage, "ml-IN");
+  assert.match(autoSubRes.data.visit.subtitles[0].translatedText, /Malayalam/);
 
   // 7. Revoke consent while call stays CONNECTED -> zero-storage purge persists across polls
   const revokeRes = await api(

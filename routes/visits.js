@@ -12,6 +12,8 @@ const {
 const {
   appendTurnToVisit,
   translateVisitSubtitlesForTarget,
+  updateVisitConsent,
+  withdrawAndPurgeVisit,
   getIceServersConfig,
   startCallOffer,
   addIceCandidateToVisit,
@@ -126,10 +128,10 @@ router.get("/:id", async (req, res) => {
     }
 
     const targetLanguage =
-      typeof req.query.targetLanguage === "string" ? req.query.targetLanguage.trim() : "en-IN";
+      typeof req.query.targetLanguage === "string" ? req.query.targetLanguage.trim() : "auto";
     const plain = visit.toObject();
 
-    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0 && targetLanguage !== "en-IN") {
+    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
       plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage);
     }
 
@@ -146,25 +148,16 @@ router.get("/:id", async (req, res) => {
  */
 router.post("/:id/consent", async (req, res) => {
   try {
-    const visit = await Visit.findById(req.params.id)
-      .populate("doctorId", "name email specialty role")
-      .populate("patientId", "name patientCode availabilityStatus age gender");
+    const granted = Boolean(req.body?.granted);
+    const visit = await updateVisitConsent({
+      visitId: req.params.id,
+      actorRole: "doctor",
+      granted,
+    });
 
     if (!visit) {
       return res.status(404).json({ error: "Visit not found." });
     }
-
-    const granted = Boolean(req.body?.granted);
-    visit.doctorConsent = granted;
-    visit.syncConsentStatus(!granted);
-
-    if (!granted) {
-      visit.purgeUnapprovedData();
-    } else if (visit.status === "PURGED") {
-      visit.status = "IN_PROGRESS";
-    }
-
-    await visit.save();
 
     await AuditLog.create({
       visitId: visit._id,
@@ -185,20 +178,10 @@ router.post("/:id/consent", async (req, res) => {
  */
 router.post("/:id/withdraw-purge", async (req, res) => {
   try {
-    const visit = await Visit.findById(req.params.id)
-      .populate("doctorId", "name email specialty role")
-      .populate("patientId", "name patientCode availabilityStatus age gender");
-
+    const visit = await withdrawAndPurgeVisit(req.params.id);
     if (!visit) {
       return res.status(404).json({ error: "Visit not found." });
     }
-
-    visit.doctorConsent = false;
-    visit.patientConsent = false;
-    visit.syncConsentStatus(true);
-    visit.purgeUnapprovedData();
-    visit.status = "PURGED";
-    await visit.save();
 
     await AuditLog.create({
       visitId: visit._id,
@@ -309,8 +292,10 @@ router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
 
     // Doctor portal audio is always labeled strictly as Doctor
     const speakerRole = "doctor";
-    const targetLanguage = req.body?.targetLanguage || "en-IN";
+    const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
+    const partnerLanguage =
+      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
 
     const turn = await processConsultationTurn({
       audioBuffer: req.file.buffer,
@@ -318,6 +303,7 @@ router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
       filename: req.file.originalname,
       speakerRole,
       targetLanguage,
+      partnerLanguage,
       previousSpeakerLanguage,
     });
 
@@ -325,10 +311,16 @@ router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
       return res.status(200).json({ visit, skipped: true });
     }
 
-    await appendTurnToVisit(visit, turn);
-    await visit.save();
+    const updatedVisit = await appendTurnToVisit(visit, turn);
+    if (!updatedVisit) {
+      return res.status(403).json({
+        error: "Consent was revoked during processing. Turn discarded with zero storage.",
+      });
+    }
 
-    return res.json({ visit, turn });
+    const plainVisit = updatedVisit.toObject();
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    return res.json({ visit: plainVisit, turn });
   } catch (err) {
     console.error("Doctor audio-turn error:", err);
     return res.status(500).json({ error: err.message || "Audio processing failed." });
@@ -363,20 +355,29 @@ router.post("/:id/text-turn", async (req, res) => {
 
     // Doctor portal audio is always labeled strictly as Doctor
     const speakerRole = "doctor";
-    const targetLanguage = req.body?.targetLanguage || "en-IN";
+    const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
+    const partnerLanguage =
+      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
 
     const turn = await processConsultationTurn({
       text,
       speakerRole,
       targetLanguage,
+      partnerLanguage,
       previousSpeakerLanguage,
     });
 
-    await appendTurnToVisit(visit, turn);
-    await visit.save();
+    const updatedVisit = await appendTurnToVisit(visit, turn);
+    if (!updatedVisit) {
+      return res.status(403).json({
+        error: "Consent was revoked during processing. Turn discarded with zero storage.",
+      });
+    }
 
-    return res.json({ visit, turn });
+    const plainVisit = updatedVisit.toObject();
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    return res.json({ visit: plainVisit, turn });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Failed to process text turn." });
   }
@@ -397,19 +398,25 @@ router.post("/:id/soap/generate", async (req, res) => {
     }
 
     const soap = await generateEnglishSoapNote(visit.dialogues, visit.visitType);
-    visit.soapDraft = {
-      subjective: soap.subjective,
-      objective: soap.objective,
-      assessment: soap.assessment,
-      plan: soap.plan,
-    };
-    if (visit.status === "IN_PROGRESS") {
-      visit.status = "PENDING_REVIEW";
-    }
-    visit.markModified("soapDraft");
-    await visit.save();
+    const updated = await Visit.findOneAndUpdate(
+      { _id: visit._id, consentStatus: "GRANTED" },
+      {
+        $set: {
+          soapDraft: {
+            subjective: soap.subjective,
+            objective: soap.objective,
+            assessment: soap.assessment,
+            plan: soap.plan,
+          },
+          ...(visit.status === "IN_PROGRESS" ? { status: "PENDING_REVIEW" } : {}),
+        },
+      },
+      { new: true }
+    )
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
 
-    return res.json({ visit, patientSummarySuggestion: soap.patientSummary });
+    return res.json({ visit: updated || visit, patientSummarySuggestion: soap.patientSummary });
   } catch (err) {
     return res.status(500).json({ error: "Failed to generate English SOAP note." });
   }
@@ -431,42 +438,51 @@ router.post("/:id/soap/approve", async (req, res) => {
 
     const { subjective, objective, assessment, plan, patientSummary, approve } = req.body || {};
 
-    visit.soapDraft = {
+    const nextDraft = {
       subjective: subjective ?? visit.soapDraft?.subjective ?? "",
       objective: objective ?? visit.soapDraft?.objective ?? "",
       assessment: assessment ?? visit.soapDraft?.assessment ?? "",
       plan: plan ?? visit.soapDraft?.plan ?? "",
     };
-    visit.markModified("soapDraft");
 
+    const setPayload = { soapDraft: nextDraft };
     if (approve !== false) {
-      visit.approvedSoap = {
-        subjective: visit.soapDraft.subjective,
-        objective: visit.soapDraft.objective,
-        assessment: visit.soapDraft.assessment,
-        plan: visit.soapDraft.plan,
+      setPayload.approvedSoap = {
+        subjective: nextDraft.subjective,
+        objective: nextDraft.objective,
+        assessment: nextDraft.assessment,
+        plan: nextDraft.plan,
         patientSummary:
           typeof patientSummary === "string" && patientSummary.trim()
             ? patientSummary.trim()
-            : visit.soapDraft.plan,
+            : nextDraft.plan,
         approvedAt: new Date(),
         approvedBy: req.user.name,
       };
-      visit.status = "APPROVED";
-      visit.markModified("approvedSoap");
+      setPayload.status = "APPROVED";
     }
 
-    await visit.save();
+    const updated = await Visit.findOneAndUpdate(
+      { _id: visit._id, consentStatus: "GRANTED" },
+      { $set: setPayload },
+      { new: true }
+    )
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!updated) {
+      return res.status(403).json({ error: "Consent was revoked before SOAP could be saved." });
+    }
 
     await AuditLog.create({
-      visitId: visit._id,
+      visitId: updated._id,
       actorId: req.user._id,
       actorRole: "doctor",
       action: approve !== false ? "SOAP_APPROVED" : "SOAP_DRAFT_SAVED",
-      details: { status: visit.status },
+      details: { status: updated.status },
     });
 
-    return res.json({ visit });
+    return res.json({ visit: updated });
   } catch (err) {
     return res.status(500).json({ error: "Failed to save or approve SOAP note." });
   }

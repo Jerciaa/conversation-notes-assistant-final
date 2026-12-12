@@ -423,15 +423,26 @@ textarea {
   border: 1px solid var(--border-subtle);
   background: #fbfaff;
   padding: 13px 15px;
-  min-height: 58px;
+  min-height: 68px;
+  max-height: 360px;
+  overflow-y: auto;
 }
 
 .subtitle-turn {
-  padding: 10px 12px;
+  padding: 11px 14px;
   border-radius: 10px;
   background: #ffffff;
   border: 1px solid var(--border-subtle);
-  margin-bottom: 8px;
+  margin-bottom: 9px;
+}
+
+.subtitle-turn.doctor-turn {
+  border-left: 4px solid var(--purple-600);
+}
+
+.subtitle-turn.patient-turn {
+  border-left: 4px solid var(--purple-400);
+  background: #fcfaff;
 }
 
 .subtitle-turn:last-child {

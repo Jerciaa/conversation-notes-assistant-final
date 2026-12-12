@@ -203,9 +203,15 @@ async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", file
 
   const transcribeData = await transcribeResp.json();
   const originalText = (transcribeData?.transcript || "").trim();
+  const scriptLang = inferLanguageFromScript(originalText);
   let detectedLanguage = normalizeLanguageCode(
     transcribeData?.language_code || (await detectLanguageWithSarvam(originalText))
   );
+  // If audio was code-mixed (e.g. English + Tamil/Hindi/Malayalam) and Indic script is present,
+  // honor the detected Indic language so both languages are translated cleanly.
+  if (detectedLanguage === "en-IN" && scriptLang !== "en-IN") {
+    detectedLanguage = scriptLang;
+  }
 
   if (!originalText) {
     return {
@@ -216,9 +222,10 @@ async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", file
     };
   }
 
-  // 2. Obtain English translation via Sarvam AI (for English SOAP & English subtitles)
+  // 2. Obtain English translation via Sarvam AI (for English SOAP & bilingual English subtitle)
   let englishText = originalText;
-  if (detectedLanguage !== "en-IN") {
+  const hasIndicScript = scriptLang !== "en-IN";
+  if (detectedLanguage !== "en-IN" || hasIndicScript) {
     const translateResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
       method: "POST",
       headers: {
@@ -257,7 +264,8 @@ async function processConsultationTurn({
   filename = "turn.webm",
   text = "",
   speakerRole,
-  targetLanguage = "en-IN",
+  targetLanguage = "auto",
+  partnerLanguage = null,
   previousSpeakerLanguage = null,
 }) {
   const speakerLabel = speakerRole === "doctor" ? "Doctor" : "Patient";
@@ -276,7 +284,11 @@ async function processConsultationTurn({
     detectedLanguage = sttResult.detectedLanguage;
   } else if (typeof text === "string" && text.trim()) {
     originalText = text.trim();
+    const scriptLang = inferLanguageFromScript(originalText);
     detectedLanguage = await detectLanguageWithSarvam(originalText);
+    if (detectedLanguage === "en-IN" && scriptLang !== "en-IN") {
+      detectedLanguage = scriptLang;
+    }
     englishText =
       detectedLanguage === "en-IN"
         ? originalText
@@ -289,13 +301,32 @@ async function processConsultationTurn({
     return null;
   }
 
-  const normalizedTarget = normalizeLanguageCode(targetLanguage || "en-IN");
-  let translatedText = originalText;
+  // Bilingual pairing rule:
+  // - Non-English (Tamil, Hindi, Malayalam, etc.) -> ALWAYS translates to English (en-IN)
+  // - English (en-IN) -> translates to the chosen/detected Indian partner language (never English->English)
+  const rawPreferred =
+    targetLanguage && targetLanguage !== "auto" && targetLanguage !== "en-IN"
+      ? normalizeLanguageCode(targetLanguage)
+      : partnerLanguage && partnerLanguage !== "auto" && partnerLanguage !== "en-IN"
+      ? normalizeLanguageCode(partnerLanguage)
+      : null;
 
-  if (normalizedTarget === "en-IN") {
-    translatedText = englishText || originalText;
-  } else if (normalizedTarget !== detectedLanguage) {
-    translatedText = await translateTextWithSarvam(originalText, detectedLanguage, normalizedTarget);
+  let bilingualTarget = "en-IN";
+  let translatedText = englishText || originalText;
+
+  if (detectedLanguage === "en-IN") {
+    if (rawPreferred && rawPreferred !== "en-IN") {
+      bilingualTarget = rawPreferred;
+      translatedText = await translateTextWithSarvam(originalText, "en-IN", bilingualTarget);
+    } else {
+      bilingualTarget = "en-IN";
+      translatedText = originalText;
+    }
+  } else {
+    // Any Indian language -> English
+    bilingualTarget = "en-IN";
+    translatedText =
+      englishText || (await translateTextWithSarvam(originalText, detectedLanguage, "en-IN"));
   }
 
   const switchedFromLanguage =
@@ -313,10 +344,10 @@ async function processConsultationTurn({
     translations: {
       [detectedLanguage]: originalText,
       "en-IN": englishText || originalText,
-      [normalizedTarget]: translatedText,
+      ...(bilingualTarget !== "en-IN" ? { [bilingualTarget]: translatedText } : {}),
     },
     detectedLanguage,
-    targetLanguage: normalizedTarget,
+    targetLanguage: bilingualTarget,
     switchedFromLanguage,
     provider: "sarvam-ai",
     timestamp: new Date(),

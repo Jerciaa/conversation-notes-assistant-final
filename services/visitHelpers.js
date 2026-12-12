@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const Visit = require("../models/Visit");
 const Patient = require("../models/Patient");
 const { generateEnglishSoapNote, translateTextWithSarvam } = require("./aiService");
 
@@ -20,13 +21,16 @@ function formatTranscript(dialogues = []) {
     .join("\n");
 }
 
+/**
+ * Atomically appends a Sarvam AI processed turn to Visit only if consentStatus === "GRANTED",
+ * avoiding Mongoose VersionError and preserving concurrent Doctor/Patient turns.
+ */
 async function appendTurnToVisit(visit, turn) {
   if (!visit || visit.consentStatus !== "GRANTED" || !turn) {
     return visit;
   }
 
-  visit.subtitles.push(turn);
-  visit.dialogues.push({
+  const dialogueItem = {
     speakerRole: turn.speakerRole,
     speakerLabel: turn.speakerLabel,
     originalText: turn.originalText,
@@ -34,84 +38,130 @@ async function appendTurnToVisit(visit, turn) {
     detectedLanguage: turn.detectedLanguage,
     switchedFromLanguage: turn.switchedFromLanguage || null,
     timestamp: turn.timestamp || new Date(),
-  });
-
-  if (!visit.detectedLanguages.includes(turn.detectedLanguage)) {
-    visit.detectedLanguages.push(turn.detectedLanguage);
-  }
-
-  visit.lastSpeakerLanguages = {
-    ...(visit.lastSpeakerLanguages || {}),
-    [turn.speakerRole]: turn.detectedLanguage,
   };
 
-  visit.dialogueSummary = formatRoleDialogueSummary(visit.dialogues);
-  visit.transcript = formatTranscript(visit.dialogues);
-  visit.zeroStoragePurgedAt = null;
+  const pushedVisit = await Visit.findOneAndUpdate(
+    { _id: visit._id, consentStatus: "GRANTED" },
+    {
+      $push: {
+        subtitles: turn,
+        dialogues: dialogueItem,
+      },
+      $addToSet: {
+        detectedLanguages: turn.detectedLanguage,
+      },
+      $set: {
+        [`lastSpeakerLanguages.${turn.speakerRole}`]: turn.detectedLanguage,
+        zeroStoragePurgedAt: null,
+        ...(visit.status === "PURGED" ? { status: "IN_PROGRESS" } : {}),
+      },
+    },
+    { new: true }
+  );
 
-  const soap = await generateEnglishSoapNote(visit.dialogues, visit.visitType);
-  visit.soapDraft = {
-    subjective: soap.subjective,
-    objective: soap.objective,
-    assessment: soap.assessment,
-    plan: soap.plan,
-  };
-
-  if (visit.status === "PURGED") {
-    visit.status = "IN_PROGRESS";
+  if (!pushedVisit) {
+    // Consent was revoked while Sarvam AI was processing -> discard silently (zero storage)
+    return null;
   }
 
-  visit.markModified("subtitles");
-  visit.markModified("dialogues");
-  visit.markModified("detectedLanguages");
-  visit.markModified("lastSpeakerLanguages");
-  visit.markModified("soapDraft");
+  const dialogueSummary = formatRoleDialogueSummary(pushedVisit.dialogues);
+  const transcript = formatTranscript(pushedVisit.dialogues);
+  const soap = await generateEnglishSoapNote(pushedVisit.dialogues, pushedVisit.visitType);
 
-  return visit;
+  const updatedVisit = await Visit.findOneAndUpdate(
+    { _id: visit._id, consentStatus: "GRANTED" },
+    {
+      $set: {
+        dialogueSummary,
+        transcript,
+        soapDraft: {
+          subjective: soap.subjective,
+          objective: soap.objective,
+          assessment: soap.assessment,
+          plan: soap.plan,
+        },
+      },
+    },
+    { new: true }
+  )
+    .populate("doctorId", "name email specialty role")
+    .populate("patientId", "name patientCode availabilityStatus age gender");
+
+  return updatedVisit;
 }
 
-async function translateVisitSubtitlesForTarget(visitDoc, targetLanguage = "en-IN") {
+/**
+ * Resolves bilingual subtitles for every turn in the conversation:
+ * - Any non-English turn (Tamil, Hindi, Malayalam, etc.) -> translates to English ("en-IN")
+ * - Any English turn ("en-IN") -> translates to the paired regional Indian language
+ *   (either explicitly selected in preferredLanguage, or the latest non-English language
+ *    detected in the conversation when preferredLanguage is "auto").
+ * Cached per subtitle in MongoDB so polling does not repeat Sarvam AI API calls.
+ */
+async function translateVisitSubtitlesForTarget(visitDoc, preferredLanguage = "auto") {
   const subtitles = visitDoc?.subtitles || [];
   if (!Array.isArray(subtitles) || subtitles.length === 0) return [];
 
-  let dirty = false;
+  const detectedNonEnglish = [...(visitDoc?.detectedLanguages || [])]
+    .reverse()
+    .find((lang) => lang && lang !== "en-IN");
+
+  // Also check subtitles directly for latest non-English language in case detectedLanguages lags
+  let latestSpokenIndianLang = detectedNonEnglish || null;
+  if (!latestSpokenIndianLang) {
+    for (let i = subtitles.length - 1; i >= 0; i -= 1) {
+      if (subtitles[i]?.detectedLanguage && subtitles[i].detectedLanguage !== "en-IN") {
+        latestSpokenIndianLang = subtitles[i].detectedLanguage;
+        break;
+      }
+    }
+  }
+
+  const partnerIndianLang =
+    preferredLanguage && preferredLanguage !== "auto" && preferredLanguage !== "en-IN"
+      ? preferredLanguage
+      : latestSpokenIndianLang;
+
   const results = [];
 
   for (let i = 0; i < subtitles.length; i += 1) {
     const sub = subtitles[i];
     const plain = typeof sub.toObject === "function" ? sub.toObject() : { ...sub };
-    const cachedMap = plain.translations && typeof plain.translations === "object" ? plain.translations : {};
+    const cachedMap =
+      plain.translations && typeof plain.translations === "object" ? plain.translations : {};
 
-    if (targetLanguage === "en-IN") {
-      plain.translatedText = plain.englishText || plain.originalText;
+    if (plain.detectedLanguage !== "en-IN") {
+      // Non-English spoken (e.g., Tamil, Hindi, Malayalam) -> always translate to English (en-IN)
+      plain.translatedText = plain.englishText || cachedMap["en-IN"] || plain.originalText;
       plain.targetLanguage = "en-IN";
-    } else if (plain.detectedLanguage === targetLanguage) {
-      plain.translatedText = plain.originalText;
-      plain.targetLanguage = targetLanguage;
-    } else if (cachedMap[targetLanguage]) {
-      plain.translatedText = cachedMap[targetLanguage];
-      plain.targetLanguage = targetLanguage;
-    } else {
-      const translated = await translateTextWithSarvam(
-        plain.originalText,
-        plain.detectedLanguage,
-        targetLanguage
-      );
-      plain.translatedText = translated;
-      plain.targetLanguage = targetLanguage;
-      plain.translations = { ...cachedMap, [targetLanguage]: translated };
+    } else if (partnerIndianLang && partnerIndianLang !== "en-IN") {
+      // English spoken -> translate to paired Indian language (e.g., ta-IN / hi-IN / ml-IN)
+      if (cachedMap[partnerIndianLang]) {
+        plain.translatedText = cachedMap[partnerIndianLang];
+      } else {
+        const translated = await translateTextWithSarvam(
+          plain.originalText,
+          "en-IN",
+          partnerIndianLang
+        );
+        plain.translatedText = translated;
+        plain.translations = { ...cachedMap, [partnerIndianLang]: translated };
 
-      if (visitDoc.subtitles?.[i]) {
-        visitDoc.subtitles[i].translations = plain.translations;
-        dirty = true;
+        if (visitDoc._id && plain.id) {
+          await Visit.updateOne(
+            { _id: visitDoc._id, consentStatus: "GRANTED", "subtitles.id": plain.id },
+            { $set: { [`subtitles.$.translations.${partnerIndianLang}`]: translated } }
+          ).catch(() => {});
+        }
       }
+      plain.targetLanguage = partnerIndianLang;
+    } else {
+      // Only English spoken so far and user chose "auto" (awaiting Indian language turn)
+      plain.translatedText = "";
+      plain.targetLanguage = "";
     }
-    results.push(plain);
-  }
 
-  if (dirty && typeof visitDoc.save === "function") {
-    visitDoc.markModified("subtitles");
-    await visitDoc.save().catch(() => {});
+    results.push(plain);
   }
 
   return results;
@@ -158,7 +208,7 @@ async function startCallOffer(visit, { initiatedBy, offer, callId }) {
     throw new Error("Valid WebRTC SDP offer is required.");
   }
   const activeCallId = callId || createNewCallId();
-  visit.callState = {
+  const nextCallState = {
     status: "RINGING",
     callId: activeCallId,
     initiatedBy,
@@ -170,8 +220,12 @@ async function startCallOffer(visit, { initiatedBy, offer, callId }) {
     endedAt: null,
     updatedAt: new Date(),
   };
-  visit.markModified("callState");
-  await visit.save();
+
+  const updated = await Visit.findByIdAndUpdate(
+    visit._id,
+    { $set: { callState: nextCallState } },
+    { new: true }
+  );
 
   if (visit.patientId) {
     await Patient.findByIdAndUpdate(visit.patientId._id || visit.patientId, {
@@ -179,7 +233,7 @@ async function startCallOffer(visit, { initiatedBy, offer, callId }) {
     });
   }
 
-  return visit.callState;
+  return updated.callState;
 }
 
 async function submitCallAnswer(visit, { answer, callId }) {
@@ -193,13 +247,23 @@ async function submitCallAnswer(visit, { answer, callId }) {
     throw new Error("Call ID mismatch with active call.");
   }
 
-  visit.callState.status = "CONNECTED";
-  visit.callState.answer = answer;
-  visit.callState.endedBy = null;
-  visit.callState.endedAt = null;
-  visit.callState.updatedAt = new Date();
-  visit.markModified("callState");
-  await visit.save();
+  const updated = await Visit.findOneAndUpdate(
+    { _id: visit._id, "callState.callId": visit.callState.callId },
+    {
+      $set: {
+        "callState.status": "CONNECTED",
+        "callState.answer": answer,
+        "callState.endedBy": null,
+        "callState.endedAt": null,
+        "callState.updatedAt": new Date(),
+      },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    throw new Error("Call state changed before answer could be applied.");
+  }
 
   if (visit.patientId) {
     await Patient.findByIdAndUpdate(visit.patientId._id || visit.patientId, {
@@ -207,7 +271,7 @@ async function submitCallAnswer(visit, { answer, callId }) {
     });
   }
 
-  return visit.callState;
+  return updated.callState;
 }
 
 async function addIceCandidateToVisit(visit, { senderRole, candidate, callId }) {
@@ -218,32 +282,30 @@ async function addIceCandidateToVisit(visit, { senderRole, candidate, callId }) 
     return visit.callState;
   }
 
-  if (senderRole === "doctor") {
-    visit.callState.doctorIceCandidates = [
-      ...(visit.callState.doctorIceCandidates || []),
-      candidate,
-    ];
-  } else {
-    visit.callState.patientIceCandidates = [
-      ...(visit.callState.patientIceCandidates || []),
-      candidate,
-    ];
-  }
+  const field =
+    senderRole === "doctor"
+      ? "callState.doctorIceCandidates"
+      : "callState.patientIceCandidates";
 
-  visit.callState.updatedAt = new Date();
-  visit.markModified("callState");
-  await visit.save();
-  return visit.callState;
+  const updated = await Visit.findOneAndUpdate(
+    { _id: visit._id, "callState.callId": visit.callState.callId },
+    {
+      $push: { [field]: candidate },
+      $set: { "callState.updatedAt": new Date() },
+    },
+    { new: true }
+  );
+
+  return updated?.callState || visit.callState;
 }
 
 async function endOrDeclineCall(visit, { endedBy, mode = "ENDED", callId }) {
   const nextStatus = mode === "DECLINED" ? "DECLINED" : "ENDED";
-  // Ignore stale hangup for an already replaced call
-  if (callId && visit.callState?.callId && visit.callState.callId !== callId) {
+  if (callId && visit.callState?.callId && callId !== visit.callState.callId) {
     return visit.callState;
   }
 
-  visit.callState = {
+  const nextCallState = {
     status: nextStatus,
     callId: visit.callState?.callId || null,
     initiatedBy: visit.callState?.initiatedBy || null,
@@ -255,8 +317,12 @@ async function endOrDeclineCall(visit, { endedBy, mode = "ENDED", callId }) {
     endedAt: new Date(),
     updatedAt: new Date(),
   };
-  visit.markModified("callState");
-  await visit.save();
+
+  const updated = await Visit.findByIdAndUpdate(
+    visit._id,
+    { $set: { callState: nextCallState } },
+    { new: true }
+  );
 
   if (visit.patientId) {
     await Patient.findByIdAndUpdate(visit.patientId._id || visit.patientId, {
@@ -264,7 +330,7 @@ async function endOrDeclineCall(visit, { endedBy, mode = "ENDED", callId }) {
     });
   }
 
-  return visit.callState;
+  return updated.callState;
 }
 
 function buildSoapArchiveText(visit) {
@@ -303,9 +369,78 @@ function buildSoapArchiveText(visit) {
   ].join("\n");
 }
 
+async function updateVisitConsent({ visitId, actorRole, granted }) {
+  const existing = await Visit.findById(visitId);
+  if (!existing) return null;
+
+  const nextDoctorConsent = actorRole === "doctor" ? Boolean(granted) : Boolean(existing.doctorConsent);
+  const nextPatientConsent = actorRole === "patient" ? Boolean(granted) : Boolean(existing.patientConsent);
+
+  let nextConsentStatus = "PENDING";
+  if (!granted) {
+    nextConsentStatus = "REVOKED";
+  } else if (nextDoctorConsent && nextPatientConsent) {
+    nextConsentStatus = "GRANTED";
+  } else {
+    nextConsentStatus = "PENDING";
+  }
+
+  const updateFields = {
+    doctorConsent: nextDoctorConsent,
+    patientConsent: nextPatientConsent,
+    consentStatus: nextConsentStatus,
+    consentUpdatedAt: new Date(),
+  };
+
+  if (!granted) {
+    updateFields.transcript = "";
+    updateFields.dialogueSummary = "";
+    updateFields.subtitles = [];
+    updateFields.dialogues = [];
+    updateFields.detectedLanguages = [];
+    updateFields.lastSpeakerLanguages = { doctor: null, patient: null };
+    updateFields.soapDraft = { subjective: "", objective: "", assessment: "", plan: "" };
+    updateFields.zeroStoragePurgedAt = new Date();
+  } else if (existing.status === "PURGED") {
+    updateFields.status = "IN_PROGRESS";
+  }
+
+  return Visit.findByIdAndUpdate(visitId, { $set: updateFields }, { new: true })
+    .populate("doctorId", "name email specialty role")
+    .populate("patientId", "name patientCode availabilityStatus age gender");
+}
+
+async function withdrawAndPurgeVisit(visitId) {
+  return Visit.findByIdAndUpdate(
+    visitId,
+    {
+      $set: {
+        doctorConsent: false,
+        patientConsent: false,
+        consentStatus: "REVOKED",
+        consentUpdatedAt: new Date(),
+        status: "PURGED",
+        transcript: "",
+        dialogueSummary: "",
+        subtitles: [],
+        dialogues: [],
+        detectedLanguages: [],
+        lastSpeakerLanguages: { doctor: null, patient: null },
+        soapDraft: { subjective: "", objective: "", assessment: "", plan: "" },
+        zeroStoragePurgedAt: new Date(),
+      },
+    },
+    { new: true }
+  )
+    .populate("doctorId", "name email specialty role")
+    .populate("patientId", "name patientCode availabilityStatus age gender");
+}
+
 module.exports = {
   appendTurnToVisit,
   translateVisitSubtitlesForTarget,
+  updateVisitConsent,
+  withdrawAndPurgeVisit,
   getIceServersConfig,
   startCallOffer,
   submitCallAnswer,

@@ -8,6 +8,7 @@ const { SUPPORTED_LANGUAGES, processConsultationTurn } = require("../services/ai
 const {
   appendTurnToVisit,
   translateVisitSubtitlesForTarget,
+  updateVisitConsent,
   getIceServersConfig,
   submitCallAnswer,
   addIceCandidateToVisit,
@@ -78,10 +79,10 @@ router.get("/visits/:id", async (req, res) => {
     if (error) return res.status(errorStatus).json({ error });
 
     const targetLanguage =
-      typeof req.query.targetLanguage === "string" ? req.query.targetLanguage.trim() : "en-IN";
+      typeof req.query.targetLanguage === "string" ? req.query.targetLanguage.trim() : "auto";
     const plain = visit.toObject();
 
-    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0 && targetLanguage !== "en-IN") {
+    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
       plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage);
     }
 
@@ -102,26 +103,21 @@ router.post("/visits/:id/consent", async (req, res) => {
     if (error) return res.status(errorStatus).json({ error });
 
     const granted = Boolean(req.body?.granted);
-    visit.patientConsent = granted;
-    visit.syncConsentStatus(!granted);
-
-    if (!granted) {
-      visit.purgeUnapprovedData();
-    } else if (visit.status === "PURGED") {
-      visit.status = "IN_PROGRESS";
-    }
-
-    await visit.save();
+    const updated = await updateVisitConsent({
+      visitId: visit._id,
+      actorRole: "patient",
+      granted,
+    });
 
     await AuditLog.create({
-      visitId: visit._id,
+      visitId: updated._id,
       actorId: req.user._id,
       actorRole: "patient",
       action: granted ? "PATIENT_CONSENT_GRANTED" : "PATIENT_CONSENT_REVOKED_PURGED",
-      details: { consentStatus: visit.consentStatus },
+      details: { consentStatus: updated.consentStatus },
     });
 
-    return res.json({ visit });
+    return res.json({ visit: updated });
   } catch (err) {
     return res.status(500).json({ error: "Failed to update patient consent." });
   }
@@ -239,8 +235,10 @@ router.post("/visits/:id/audio-turn", upload.single("audio"), async (req, res) =
       return res.status(400).json({ error: "Audio file buffer is required." });
     }
 
-    const targetLanguage = req.body?.targetLanguage || "en-IN";
+    const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.patient || null;
+    const partnerLanguage =
+      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
 
     const turn = await processConsultationTurn({
       audioBuffer: req.file.buffer,
@@ -248,6 +246,7 @@ router.post("/visits/:id/audio-turn", upload.single("audio"), async (req, res) =
       filename: req.file.originalname,
       speakerRole: "patient",
       targetLanguage,
+      partnerLanguage,
       previousSpeakerLanguage,
     });
 
@@ -255,10 +254,16 @@ router.post("/visits/:id/audio-turn", upload.single("audio"), async (req, res) =
       return res.status(200).json({ visit, skipped: true });
     }
 
-    await appendTurnToVisit(visit, turn);
-    await visit.save();
+    const updatedVisit = await appendTurnToVisit(visit, turn);
+    if (!updatedVisit) {
+      return res.status(403).json({
+        error: "Consent was revoked during processing. Turn discarded with zero storage.",
+      });
+    }
 
-    return res.json({ visit, turn });
+    const plainVisit = updatedVisit.toObject();
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    return res.json({ visit: plainVisit, turn });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Audio turn processing failed." });
   } finally {
@@ -283,20 +288,29 @@ router.post("/visits/:id/text-turn", async (req, res) => {
     const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
     if (!text) return res.status(400).json({ error: "Text is required." });
 
-    const targetLanguage = req.body?.targetLanguage || "en-IN";
+    const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.patient || null;
+    const partnerLanguage =
+      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
 
     const turn = await processConsultationTurn({
       text,
       speakerRole: "patient",
       targetLanguage,
+      partnerLanguage,
       previousSpeakerLanguage,
     });
 
-    await appendTurnToVisit(visit, turn);
-    await visit.save();
+    const updatedVisit = await appendTurnToVisit(visit, turn);
+    if (!updatedVisit) {
+      return res.status(403).json({
+        error: "Consent was revoked during processing. Turn discarded with zero storage.",
+      });
+    }
 
-    return res.json({ visit, turn });
+    const plainVisit = updatedVisit.toObject();
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    return res.json({ visit: plainVisit, turn });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Failed to process patient text turn." });
   }

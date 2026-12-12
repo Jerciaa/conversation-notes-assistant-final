@@ -20,25 +20,25 @@ import { apiRequest, downloadPatientSoapArchive } from "../api";
 import { useWebRTCCall } from "../hooks/useWebRTCCall";
 import { useAutoSpeechCapture } from "../hooks/useAutoSpeechCapture";
 
-const LANGUAGES = [
-  { code: "en-IN", label: "English (en-IN)" },
-  { code: "hi-IN", label: "Hindi (hi-IN)" },
-  { code: "ta-IN", label: "Tamil (ta-IN)" },
-  { code: "te-IN", label: "Telugu (te-IN)" },
-  { code: "kn-IN", label: "Kannada (kn-IN)" },
-  { code: "ml-IN", label: "Malayalam (ml-IN)" },
-  { code: "bn-IN", label: "Bengali (bn-IN)" },
-  { code: "mr-IN", label: "Marathi (mr-IN)" },
-  { code: "gu-IN", label: "Gujarati (gu-IN)" },
-  { code: "pa-IN", label: "Punjabi (pa-IN)" },
-  { code: "od-IN", label: "Odia (od-IN)" },
+const BILINGUAL_PAIRS = [
+  { code: "auto", label: "Auto Bilingual (English ⇄ Detected Language)" },
+  { code: "ta-IN", label: "English ⇄ Tamil (ta-IN)" },
+  { code: "hi-IN", label: "English ⇄ Hindi (hi-IN)" },
+  { code: "ml-IN", label: "English ⇄ Malayalam (ml-IN)" },
+  { code: "te-IN", label: "English ⇄ Telugu (te-IN)" },
+  { code: "kn-IN", label: "English ⇄ Kannada (kn-IN)" },
+  { code: "bn-IN", label: "English ⇄ Bengali (bn-IN)" },
+  { code: "mr-IN", label: "English ⇄ Marathi (mr-IN)" },
+  { code: "gu-IN", label: "English ⇄ Gujarati (gu-IN)" },
+  { code: "pa-IN", label: "English ⇄ Punjabi (pa-IN)" },
+  { code: "od-IN", label: "English ⇄ Odia (od-IN)" },
 ];
 
 export default function PatientPortal({ user, onLogout }) {
   const [visits, setVisits] = useState([]);
   const [selectedVisitId, setSelectedVisitId] = useState("");
   const [activeVisit, setActiveVisit] = useState(null);
-  const [targetLanguage, setTargetLanguage] = useState("en-IN");
+  const [targetLanguage, setTargetLanguage] = useState("auto");
   const [displayMode, setDisplayMode] = useState("both");
   const [autoCaptionsEnabled, setAutoCaptionsEnabled] = useState(true);
 
@@ -547,7 +547,7 @@ export default function PatientPortal({ user, onLogout }) {
                   <h3 className="card-title">
                     <Languages size={17} color="#6d28d9" />
                     <span className="live-badge">Live</span>
-                    Patient Preferred-Language Subtitles (Sarvam AI)
+                    Continuous Bilingual Q&amp;A Subtitles (Doctor &amp; Patient)
                   </h3>
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                     {isAutoListening && (
@@ -569,24 +569,26 @@ export default function PatientPortal({ user, onLogout }) {
                 <div className="subtitle-controls">
                   <select
                     className="select-control"
-                    style={{ width: "auto", minWidth: 220 }}
+                    style={{ width: "auto", minWidth: 270 }}
                     value={targetLanguage}
                     onChange={(e) => setTargetLanguage(e.target.value)}
+                    aria-label="Bilingual subtitle language pair"
                   >
-                    {LANGUAGES.map((l) => (
+                    {BILINGUAL_PAIRS.map((l) => (
                       <option key={l.code} value={l.code}>
-                        Read subtitles in: {l.label}
+                        Bilingual Pair: {l.label}
                       </option>
                     ))}
                   </select>
 
                   <select
                     className="select-control"
-                    style={{ width: "auto", minWidth: 170 }}
+                    style={{ width: "auto", minWidth: 190 }}
                     value={displayMode}
                     onChange={(e) => setDisplayMode(e.target.value)}
+                    aria-label="Subtitle display mode"
                   >
-                    <option value="both">Original + Translated</option>
+                    <option value="both">Bilingual (Both in Same Subtitle)</option>
                     <option value="translated">Translated Only</option>
                     <option value="original">Original Only</option>
                   </select>
@@ -635,15 +637,25 @@ export default function PatientPortal({ user, onLogout }) {
                         </div>
                       ) : (
                         (activeVisit.subtitles || []).map((sub) => (
-                          <div key={sub.id} className="subtitle-turn">
+                          <div
+                            key={sub.id}
+                            className={`subtitle-turn ${
+                              sub.speakerRole === "doctor" ? "doctor-turn" : "patient-turn"
+                            }`}
+                          >
                             <div className="subtitle-turn-head">
                               <span style={{ fontWeight: 700, color: "var(--purple-700)" }}>
                                 {sub.speakerLabel}
                               </span>
-                              <div style={{ display: "flex", gap: 6 }}>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                                 <span className="pill pill-purple">
                                   Spoken: {sub.detectedLanguage}
                                 </span>
+                                {sub.targetLanguage && (
+                                  <span className="pill pill-green">
+                                    Translated: {sub.targetLanguage}
+                                  </span>
+                                )}
                                 {sub.switchedFromLanguage && (
                                   <span className="pill pill-amber">
                                     Switched: {sub.switchedFromLanguage} → {sub.detectedLanguage}
@@ -652,20 +664,24 @@ export default function PatientPortal({ user, onLogout }) {
                               </div>
                             </div>
                             {(displayMode === "both" || displayMode === "original") && (
-                              <div style={{ fontSize: 13.5 }}>{sub.originalText}</div>
-                            )}
-                            {(displayMode === "both" || displayMode === "translated") && (
-                              <div
-                                style={{
-                                  fontSize: 13,
-                                  color: "var(--purple-700)",
-                                  fontWeight: 500,
-                                  marginTop: displayMode === "both" ? 4 : 0,
-                                }}
-                              >
-                                [{sub.targetLanguage}] {sub.translatedText}
+                              <div style={{ fontSize: 13.5, color: "var(--text-primary)" }}>
+                                <strong>[{sub.detectedLanguage}]</strong> {sub.originalText}
                               </div>
                             )}
+                            {(displayMode === "both" || displayMode === "translated") &&
+                              sub.translatedText &&
+                              sub.targetLanguage && (
+                                <div
+                                  style={{
+                                    fontSize: 13.5,
+                                    color: "var(--purple-700)",
+                                    fontWeight: 500,
+                                    marginTop: displayMode === "both" ? 4 : 0,
+                                  }}
+                                >
+                                  <strong>[{sub.targetLanguage}]</strong> {sub.translatedText}
+                                </div>
+                              )}
                           </div>
                         ))
                       )}

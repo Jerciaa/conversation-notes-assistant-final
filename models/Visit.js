@@ -107,7 +107,7 @@ const visitSchema = new mongoose.Schema(
     },
     zeroStoragePurgedAt: { type: Date, default: null },
   },
-  { timestamps: true }
+  { timestamps: true, versionKey: false }
 );
 
 visitSchema.methods.syncConsentStatus = function syncConsentStatus(explicitRevoke = false) {

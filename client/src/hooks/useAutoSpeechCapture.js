@@ -97,6 +97,9 @@ export function useAutoSpeechCapture({
           activeRecorder = recorder;
           const chunks = [];
           let peakRms = 0;
+          let lastVoiceAt = 0;
+          let stoppedBySilence = false;
+          const startedAt = Date.now();
           const dataArr = analyser ? new Uint8Array(analyser.fftSize) : null;
 
           const sampleMeter = () => {
@@ -111,7 +114,25 @@ export function useAutoSpeechCapture({
               const rms = Math.sqrt(sumSq / dataArr.length);
               if (!isMutedRef.current) {
                 if (rms > peakRms) peakRms = rms;
+                if (rms > 0.015) {
+                  lastVoiceAt = Date.now();
+                }
                 setSpeechLevel(Math.min(100, Math.round(rms * 400)));
+
+                // Natural Q&A turn segmentation: stop ~900ms after speaker finishes a phrase
+                if (
+                  !stoppedBySilence &&
+                  lastVoiceAt > 0 &&
+                  Date.now() - startedAt > 1200 &&
+                  Date.now() - lastVoiceAt > 900
+                ) {
+                  stoppedBySilence = true;
+                  if (cycleTimer) clearTimeout(cycleTimer);
+                  if (recorder.state === "recording") {
+                    recorder.stop();
+                    return;
+                  }
+                }
               } else {
                 setSpeechLevel(0);
               }
