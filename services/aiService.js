@@ -1,0 +1,423 @@
+const SARVAM_BASE_URL = process.env.SARVAM_BASE_URL || "https://api.sarvam.ai";
+const SARVAM_STT_MODEL = process.env.SARVAM_STT_MODEL || "saaras:v4";
+const SARVAM_TRANSLATE_MODEL = process.env.SARVAM_TRANSLATE_MODEL || "mayura:v1";
+const SARVAM_CHAT_MODEL = process.env.SARVAM_CHAT_MODEL || "sarvam-105b";
+
+const SUPPORTED_LANGUAGES = [
+  { code: "en-IN", label: "English (en-IN)" },
+  { code: "hi-IN", label: "Hindi (hi-IN)" },
+  { code: "ta-IN", label: "Tamil (ta-IN)" },
+  { code: "te-IN", label: "Telugu (te-IN)" },
+  { code: "kn-IN", label: "Kannada (kn-IN)" },
+  { code: "ml-IN", label: "Malayalam (ml-IN)" },
+  { code: "bn-IN", label: "Bengali (bn-IN)" },
+  { code: "mr-IN", label: "Marathi (mr-IN)" },
+  { code: "gu-IN", label: "Gujarati (gu-IN)" },
+  { code: "pa-IN", label: "Punjabi (pa-IN)" },
+  { code: "od-IN", label: "Odia (od-IN)" },
+];
+
+function getSarvamApiKey() {
+  const key = process.env.SARVAM_API_KEY || "";
+  if (!key || key === "your_sarvam_api_key_here") return "";
+  return key.trim();
+}
+
+function normalizeLanguageCode(code) {
+  if (!code || typeof code !== "string") return "en-IN";
+  const cleaned = code.trim();
+  if (cleaned === "en" || cleaned === "en-US" || cleaned === "en-GB") return "en-IN";
+  if (cleaned === "hi") return "hi-IN";
+  if (cleaned === "ta") return "ta-IN";
+  if (cleaned === "te") return "te-IN";
+  if (cleaned === "kn") return "kn-IN";
+  if (cleaned === "ml") return "ml-IN";
+  if (cleaned === "bn") return "bn-IN";
+  if (cleaned === "mr") return "mr-IN";
+  if (cleaned === "gu") return "gu-IN";
+  if (cleaned === "pa") return "pa-IN";
+  if (cleaned === "or" || cleaned === "od") return "od-IN";
+  return cleaned;
+}
+
+/**
+ * Local script heuristic used ONLY when SARVAM_API_KEY is absent in offline dev/tests.
+ */
+function inferLanguageFromScript(text) {
+  if (!text || typeof text !== "string") return "en-IN";
+  if (/[\u0900-\u097F]/.test(text)) return "hi-IN";
+  if (/[\u0B80-\u0BFF]/.test(text)) return "ta-IN";
+  if (/[\u0C00-\u0C7F]/.test(text)) return "te-IN";
+  if (/[\u0C80-\u0CFF]/.test(text)) return "kn-IN";
+  if (/[\u0D00-\u0D7F]/.test(text)) return "ml-IN";
+  if (/[\u0980-\u09FF]/.test(text)) return "bn-IN";
+  if (/[\u0A80-\u0AFF]/.test(text)) return "gu-IN";
+  if (/[\u0A00-\u0A7F]/.test(text)) return "pa-IN";
+  if (/[\u0B00-\u0B7F]/.test(text)) return "od-IN";
+  return "en-IN";
+}
+
+/**
+ * Autonomous per-turn language identification using Sarvam AI /text-lid.
+ */
+async function detectLanguageWithSarvam(text) {
+  const apiKey = getSarvamApiKey();
+  if (!apiKey || !text?.trim()) {
+    return inferLanguageFromScript(text);
+  }
+
+  try {
+    const response = await fetch(`${SARVAM_BASE_URL}/text-lid`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "api-subscription-key": apiKey,
+      },
+      body: JSON.stringify({ input: text.trim() }),
+    });
+
+    if (!response.ok) {
+      return inferLanguageFromScript(text);
+    }
+
+    const data = await response.json();
+    return normalizeLanguageCode(data?.language_code || inferLanguageFromScript(text));
+  } catch {
+    return inferLanguageFromScript(text);
+  }
+}
+
+/**
+ * Sarvam AI /translate exclusively for subtitle & dialogue translation.
+ */
+async function translateTextWithSarvam(text, sourceLanguage, targetLanguage = "en-IN") {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return "";
+
+  const src = normalizeLanguageCode(sourceLanguage);
+  const tgt = normalizeLanguageCode(targetLanguage || "en-IN");
+
+  if (src === tgt) {
+    return trimmed;
+  }
+
+  const apiKey = getSarvamApiKey();
+  if (!apiKey) {
+    return `[Sarvam Translate -> ${tgt}] ${trimmed}`;
+  }
+
+  try {
+    const response = await fetch(`${SARVAM_BASE_URL}/translate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "api-subscription-key": apiKey,
+      },
+      body: JSON.stringify({
+        input: trimmed,
+        source_language_code: src || "auto",
+        target_language_code: tgt,
+        model: SARVAM_TRANSLATE_MODEL,
+        numerals_format: "international",
+      }),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      console.warn("Sarvam translate non-OK:", response.status, errText);
+      return trimmed;
+    }
+
+    const data = await response.json();
+    return (data?.translated_text || trimmed).trim();
+  } catch (err) {
+    console.warn("Sarvam translate error:", err.message);
+    return trimmed;
+  }
+}
+
+/**
+ * Sarvam AI /speech-to-text exclusively for audio transcription and autonomous per-turn language ID.
+ * Never pre-sets or locks a fixed patient language.
+ */
+async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", filename = "turn.webm" }) {
+  if (!buffer || buffer.length === 0) {
+    throw new Error("Empty audio buffer.");
+  }
+
+  const apiKey = getSarvamApiKey();
+  if (!apiKey) {
+    throw new Error(
+      "SARVAM_API_KEY is not configured. Add SARVAM_API_KEY to enable live Sarvam AI audio transcription."
+    );
+  }
+
+  const makeForm = (mode) => {
+    const form = new FormData();
+    const blob = new Blob([buffer], { type: mimeType || "audio/webm" });
+    form.append("file", blob, filename || "turn.webm");
+    form.append("model", SARVAM_STT_MODEL);
+    if (mode) {
+      form.append("mode", mode);
+    }
+    return form;
+  };
+
+  // 1. Primary verbatim/transcribe call with autonomous language detection (no fixed language)
+  const transcribeResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
+    method: "POST",
+    headers: {
+      "api-subscription-key": apiKey,
+    },
+    body: makeForm("transcribe"),
+  });
+
+  if (!transcribeResp.ok) {
+    const errBody = await transcribeResp.text().catch(() => "");
+    throw new Error(`Sarvam STT failed (${transcribeResp.status}): ${errBody || "Unknown error"}`);
+  }
+
+  const transcribeData = await transcribeResp.json();
+  const originalText = (transcribeData?.transcript || "").trim();
+  let detectedLanguage = normalizeLanguageCode(
+    transcribeData?.language_code || (await detectLanguageWithSarvam(originalText))
+  );
+
+  if (!originalText) {
+    return {
+      originalText: "",
+      englishText: "",
+      detectedLanguage,
+      provider: "sarvam-ai",
+    };
+  }
+
+  // 2. Obtain English translation via Sarvam AI (for English SOAP & English subtitles)
+  let englishText = originalText;
+  if (detectedLanguage !== "en-IN") {
+    const translateResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
+      method: "POST",
+      headers: {
+        "api-subscription-key": apiKey,
+      },
+      body: makeForm("translate"),
+    }).catch(() => null);
+
+    if (translateResp && translateResp.ok) {
+      const tData = await translateResp.json().catch(() => ({}));
+      if (tData?.transcript?.trim()) {
+        englishText = tData.transcript.trim();
+      } else {
+        englishText = await translateTextWithSarvam(originalText, detectedLanguage, "en-IN");
+      }
+    } else {
+      englishText = await translateTextWithSarvam(originalText, detectedLanguage, "en-IN");
+    }
+  }
+
+  return {
+    originalText,
+    englishText,
+    detectedLanguage,
+    provider: "sarvam-ai",
+  };
+}
+
+/**
+ * Process either an in-memory audio turn or a text turn through Sarvam AI exclusively,
+ * detecting language autonomously on every turn and flagging mid-conversation language switches.
+ */
+async function processConsultationTurn({
+  audioBuffer = null,
+  mimeType = "audio/webm",
+  filename = "turn.webm",
+  text = "",
+  speakerRole,
+  targetLanguage = "en-IN",
+  previousSpeakerLanguage = null,
+}) {
+  const speakerLabel = speakerRole === "doctor" ? "Doctor" : "Patient";
+  let originalText = "";
+  let englishText = "";
+  let detectedLanguage = "en-IN";
+
+  if (audioBuffer && audioBuffer.length > 0) {
+    const sttResult = await transcribeAudioWithSarvam({
+      buffer: audioBuffer,
+      mimeType,
+      filename,
+    });
+    originalText = sttResult.originalText;
+    englishText = sttResult.englishText;
+    detectedLanguage = sttResult.detectedLanguage;
+  } else if (typeof text === "string" && text.trim()) {
+    originalText = text.trim();
+    detectedLanguage = await detectLanguageWithSarvam(originalText);
+    englishText =
+      detectedLanguage === "en-IN"
+        ? originalText
+        : await translateTextWithSarvam(originalText, detectedLanguage, "en-IN");
+  } else {
+    throw new Error("Audio buffer or non-empty text turn is required.");
+  }
+
+  if (!originalText) {
+    return null;
+  }
+
+  const normalizedTarget = normalizeLanguageCode(targetLanguage || "en-IN");
+  let translatedText = originalText;
+
+  if (normalizedTarget === "en-IN") {
+    translatedText = englishText || originalText;
+  } else if (normalizedTarget !== detectedLanguage) {
+    translatedText = await translateTextWithSarvam(originalText, detectedLanguage, normalizedTarget);
+  }
+
+  const switchedFromLanguage =
+    previousSpeakerLanguage && previousSpeakerLanguage !== detectedLanguage
+      ? previousSpeakerLanguage
+      : null;
+
+  return {
+    id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    speakerRole,
+    speakerLabel,
+    originalText,
+    translatedText,
+    englishText: englishText || originalText,
+    detectedLanguage,
+    targetLanguage: normalizedTarget,
+    switchedFromLanguage,
+    provider: "sarvam-ai",
+    timestamp: new Date(),
+  };
+}
+
+function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care Follow-up") {
+  const patientTurns = dialogues
+    .filter((d) => d.speakerRole === "patient")
+    .map((d) => d.englishText || d.originalText)
+    .filter(Boolean);
+  const doctorTurns = dialogues
+    .filter((d) => d.speakerRole === "doctor")
+    .map((d) => d.englishText || d.originalText)
+    .filter(Boolean);
+
+  const subjective =
+    patientTurns.length > 0
+      ? patientTurns.join(" ")
+      : "No patient symptoms recorded yet.";
+  const objective = `Teleconsultation (${visitType}) conducted with dual consent active. ${
+    doctorTurns.length > 0
+      ? `Clinician inquiry documented across ${doctorTurns.length} turn(s).`
+      : "Awaiting clinician physical/objective findings."
+  }`;
+  const assessment =
+    patientTurns.length > 0
+      ? `Clinical evaluation for reported concerns: ${patientTurns[0]}`
+      : "Pending clinical assessment.";
+  const plan =
+    doctorTurns.length > 0
+      ? doctorTurns.join(" ")
+      : "Continue monitoring symptoms, maintain hydration, and follow up as advised by clinician.";
+
+  const patientSummary =
+    patientTurns.length > 0
+      ? `Summary of your ${visitType}: ${plan}`
+      : "Consultation notes will appear here after clinical review.";
+
+  return {
+    subjective,
+    objective,
+    assessment,
+    plan,
+    patientSummary,
+  };
+}
+
+/**
+ * Generates structured English SOAP note using Sarvam AI Chat Completions (/v2/chat/completions),
+ * with deterministic local fallback when offline/unkeyed.
+ */
+async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care Follow-up") {
+  if (!Array.isArray(dialogues) || dialogues.length === 0) {
+    return {
+      subjective: "",
+      objective: "",
+      assessment: "",
+      plan: "",
+      patientSummary: "",
+    };
+  }
+
+  const roleLabeledEnglish = dialogues
+    .map((d) => `${d.speakerLabel}: ${d.englishText || d.originalText}`)
+    .join("\n");
+
+  const apiKey = getSarvamApiKey();
+  if (!apiKey) {
+    return buildDeterministicEnglishSoap(dialogues, visitType);
+  }
+
+  try {
+    const response = await fetch(`${SARVAM_BASE_URL}/v2/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "api-subscription-key": apiKey,
+      },
+      body: JSON.stringify({
+        model: SARVAM_CHAT_MODEL,
+        temperature: 0.2,
+        max_tokens: 700,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a clinical documentation assistant. Convert the consultation dialogue into a concise English SOAP note JSON object with exact keys: subjective, objective, assessment, plan, patientSummary. Respond with valid JSON only.",
+          },
+          {
+            role: "user",
+            content: `Visit Type: ${visitType}\n\nDialogue:\n${roleLabeledEnglish}`,
+          },
+        ],
+      }),
+    });
+
+    if (!response.ok) {
+      return buildDeterministicEnglishSoap(dialogues, visitType);
+    }
+
+    const data = await response.json();
+    const raw = data?.choices?.[0]?.message?.content || "";
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      return buildDeterministicEnglishSoap(dialogues, visitType);
+    }
+
+    const parsed = JSON.parse(jsonMatch[0]);
+    const fallback = buildDeterministicEnglishSoap(dialogues, visitType);
+
+    return {
+      subjective: String(parsed.subjective || fallback.subjective).trim(),
+      objective: String(parsed.objective || fallback.objective).trim(),
+      assessment: String(parsed.assessment || fallback.assessment).trim(),
+      plan: String(parsed.plan || fallback.plan).trim(),
+      patientSummary: String(parsed.patientSummary || fallback.patientSummary).trim(),
+    };
+  } catch (err) {
+    console.warn("Sarvam SOAP generation fallback used:", err.message);
+    return buildDeterministicEnglishSoap(dialogues, visitType);
+  }
+}
+
+module.exports = {
+  SUPPORTED_LANGUAGES,
+  normalizeLanguageCode,
+  detectLanguageWithSarvam,
+  translateTextWithSarvam,
+  transcribeAudioWithSarvam,
+  processConsultationTurn,
+  generateEnglishSoapNote,
+};

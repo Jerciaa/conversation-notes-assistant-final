@@ -1,0 +1,360 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const mongoose = require("mongoose");
+const { MongoMemoryServer } = require("mongodb-memory-server");
+
+process.env.JWT_SECRET = "test_jwt_secret_convo_notes";
+process.env.SARVAM_API_KEY = "test_sarvam_key";
+
+const { createApp } = require("../server");
+const { ensureSampleData } = require("../seed/sampleData");
+const Visit = require("../models/Visit");
+
+let mongoServer;
+let server;
+let baseUrl;
+const originalFetch = global.fetch;
+const sarvamCalls = [];
+
+function installSarvamFetchMock() {
+  global.fetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (!urlStr.startsWith("https://api.sarvam.ai")) {
+      return originalFetch(url, init);
+    }
+
+    sarvamCalls.push({ url: urlStr, headers: init.headers });
+
+    if (urlStr.endsWith("/speech-to-text")) {
+      return new Response(
+        JSON.stringify({
+          request_id: "sarvam-stt-1",
+          transcript: "मुझे दो दिन से बुखार है",
+          language_code: "hi-IN",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    if (urlStr.endsWith("/text-lid")) {
+      const body = JSON.parse(init.body || "{}");
+      const txt = body.input || "";
+      let language_code = "en-IN";
+      if (/[\u0900-\u097F]/.test(txt)) language_code = "hi-IN";
+      else if (/[\u0B80-\u0BFF]/.test(txt)) language_code = "ta-IN";
+      return new Response(
+        JSON.stringify({ request_id: "sarvam-lid-1", language_code }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    if (urlStr.endsWith("/translate")) {
+      const body = JSON.parse(init.body || "{}");
+      const input = body.input || "";
+      let translated_text = input;
+      if (input.includes("बुखार")) {
+        translated_text = "I have had a fever for two days.";
+      } else if (/[\u0B80-\u0BFF]/.test(input)) {
+        translated_text = "I also have mild body ache since yesterday.";
+      }
+      return new Response(
+        JSON.stringify({
+          request_id: "sarvam-tr-1",
+          translated_text,
+          source_language_code: body.source_language_code || "hi-IN",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    if (urlStr.endsWith("/v2/chat/completions")) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  subjective: "Patient reports fever for two days and mild body ache since yesterday.",
+                  objective: "Teleconsultation conducted with Sarvam AI multilingual subtitles.",
+                  assessment: "Acute febrile illness with myalgia.",
+                  plan: "Hydration, antipyretic as advised, monitor temperature, and follow up in 48 hours.",
+                  patientSummary: "Drink plenty of fluids, take fever medicine as directed, and follow up in 48 hours.",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    throw new Error(`Unexpected Sarvam URL in test: ${urlStr}`);
+  };
+}
+
+test.before(async () => {
+  mongoServer = await MongoMemoryServer.create();
+  await mongoose.connect(mongoServer.getUri());
+  await ensureSampleData();
+  installSarvamFetchMock();
+
+  const app = createApp();
+  await new Promise((resolve) => {
+    server = app.listen(0, () => {
+      const addr = server.address();
+      baseUrl = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    });
+  });
+});
+
+test.after(async () => {
+  global.fetch = originalFetch;
+  if (server) await new Promise((resolve) => server.close(resolve));
+  await mongoose.disconnect();
+  if (mongoServer) await mongoServer.stop();
+});
+
+async function api(path, options = {}, token = "") {
+  const isForm = options.body instanceof FormData;
+  const headers = {
+    ...(isForm ? {} : { "Content-Type": "application/json" }),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(options.headers || {}),
+  };
+  const res = await originalFetch(`${baseUrl}${path}`, { ...options, headers });
+  const ct = res.headers.get("content-type") || "";
+  const data = ct.includes("application/json") ? await res.json() : await res.text();
+  return { status: res.status, data };
+}
+
+test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-language switch, zero-storage purge, and English SOAP", async () => {
+  // 1. Health check
+  const health = await api("/api/health");
+  assert.equal(health.status, 200);
+  assert.equal(health.data.aiProvider, "sarvam-ai");
+  assert.equal(health.data.zeroAudioStorage, true);
+
+  // 2. Auth guards (safe bcrypt string validation + role enforcement)
+  const badLogin = await api("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "dr.anjali@convo.local" }),
+  });
+  assert.equal(badLogin.status, 400);
+
+  const wrongPortal = await api("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({
+      email: "dr.anjali@convo.local",
+      password: "Doctor@123",
+      role: "patient",
+    }),
+  });
+  assert.equal(wrongPortal.status, 403);
+
+  const docLogin = await api("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({
+      email: "dr.anjali@convo.local",
+      password: "Doctor@123",
+      role: "doctor",
+    }),
+  });
+  assert.equal(docLogin.status, 200);
+  assert.equal(docLogin.data.user.role, "doctor");
+  const doctorToken = docLogin.data.token;
+
+  const patLogin = await api("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({
+      email: "arjun@convo.local",
+      password: "Patient@123",
+      role: "patient",
+    }),
+  });
+  assert.equal(patLogin.status, 200);
+  assert.equal(patLogin.data.user.role, "patient");
+  const patientToken = patLogin.data.token;
+
+  // 3. Create new consultation visit for Arjun Menon (PAT-103)
+  const patientsRes = await api("/api/visits/patients", {}, doctorToken);
+  const arjun = patientsRes.data.patients.find((p) => p.patientCode === "PAT-103");
+  assert.ok(arjun);
+
+  const created = await api(
+    "/api/visits",
+    {
+      method: "POST",
+      body: JSON.stringify({ patientId: arjun._id, visitType: "Primary Care Follow-up" }),
+    },
+    doctorToken
+  );
+  assert.equal(created.status, 201);
+  const visitId = created.data.visit._id;
+  assert.equal(created.data.visit.consentStatus, "PENDING");
+
+  // 4. Reject audio/text turns while dual consent is PENDING (zero storage)
+  const blockedForm = new FormData();
+  blockedForm.append("audio", new Blob([Buffer.from("dummy-audio")], { type: "audio/webm" }), "test.webm");
+  const blockedAudio = await api(
+    `/api/visits/${visitId}/audio-turn`,
+    { method: "POST", body: blockedForm },
+    doctorToken
+  );
+  assert.equal(blockedAudio.status, 403);
+
+  // 5. Two-way WebRTC call offer -> answer -> ICE -> stays CONNECTED across polls
+  const callId = "call-verify-101";
+  const offerRes = await api(
+    `/api/visits/${visitId}/call/offer`,
+    {
+      method: "POST",
+      body: JSON.stringify({ callId, offer: { type: "offer", sdp: "v=0\r\n" } }),
+    },
+    doctorToken
+  );
+  assert.equal(offerRes.status, 200);
+  assert.equal(offerRes.data.callState.status, "RINGING");
+
+  const answerRes = await api(
+    `/api/patient-portal/visits/${visitId}/call/answer`,
+    {
+      method: "POST",
+      body: JSON.stringify({ callId, answer: { type: "answer", sdp: "v=0\r\n" } }),
+    },
+    patientToken
+  );
+  assert.equal(answerRes.status, 200);
+  assert.equal(answerRes.data.callState.status, "CONNECTED");
+
+  const docIce = await api(
+    `/api/visits/${visitId}/call/ice-candidate`,
+    {
+      method: "POST",
+      body: JSON.stringify({ callId, candidate: { candidate: "candidate:1" } }),
+    },
+    doctorToken
+  );
+  assert.equal(docIce.status, 200);
+  assert.equal(docIce.data.callState.doctorIceCandidates.length, 1);
+
+  // Poll on doctor confirms call remains CONNECTED
+  const docPoll = await api(`/api/visits/${visitId}`, {}, doctorToken);
+  assert.equal(docPoll.data.visit.callState.status, "CONNECTED");
+
+  // 6. Patient grants dual consent -> Sarvam AI autonomous LID + mid-conversation language switch
+  const grantRes = await api(
+    `/api/patient-portal/visits/${visitId}/consent`,
+    { method: "POST", body: JSON.stringify({ granted: true }) },
+    patientToken
+  );
+  assert.equal(grantRes.status, 200);
+  assert.equal(grantRes.data.visit.consentStatus, "GRANTED");
+
+  // Turn 1: Doctor speaks English
+  const turn1 = await api(
+    `/api/visits/${visitId}/text-turn`,
+    {
+      method: "POST",
+      body: JSON.stringify({ text: "What brings you in today?", speakerRole: "doctor" }),
+    },
+    doctorToken
+  );
+  assert.equal(turn1.status, 200);
+  assert.equal(turn1.data.turn.detectedLanguage, "en-IN");
+
+  // Turn 2: Patient sends audio in Hindi -> Sarvam STT detects hi-IN autonomously
+  const audioForm = new FormData();
+  audioForm.append("audio", new Blob([Buffer.from("fake-wav-bytes")], { type: "audio/wav" }), "pat.wav");
+  const turn2 = await api(
+    `/api/patient-portal/visits/${visitId}/audio-turn`,
+    { method: "POST", body: audioForm },
+    patientToken
+  );
+  assert.equal(turn2.status, 200);
+  assert.equal(turn2.data.turn.detectedLanguage, "hi-IN");
+
+  // Turn 3: Patient switches mid-conversation to Tamil -> autonomous switch detected
+  const turn3 = await api(
+    `/api/patient-portal/visits/${visitId}/text-turn`,
+    {
+      method: "POST",
+      body: JSON.stringify({ text: "நேற்றிலிருந்து உடம்பு வலியும் உள்ளது." }),
+    },
+    patientToken
+  );
+  assert.equal(turn3.status, 200);
+  assert.equal(turn3.data.turn.detectedLanguage, "ta-IN");
+  assert.equal(turn3.data.turn.switchedFromLanguage, "hi-IN");
+  assert.match(turn3.data.visit.dialogueSummary, /Doctor:/);
+  assert.match(turn3.data.visit.dialogueSummary, /Patient:/);
+
+  // Verify Sarvam AI API headers used api-subscription-key
+  assert.ok(sarvamCalls.some((c) => c.url.includes("/speech-to-text")));
+  assert.ok(sarvamCalls.every((c) => c.headers["api-subscription-key"] === "test_sarvam_key"));
+
+  // 7. Revoke consent while call stays CONNECTED -> zero-storage purge persists across polls
+  const revokeRes = await api(
+    `/api/patient-portal/visits/${visitId}/consent`,
+    { method: "POST", body: JSON.stringify({ granted: false }) },
+    patientToken
+  );
+  assert.equal(revokeRes.status, 200);
+  assert.equal(revokeRes.data.visit.consentStatus, "REVOKED");
+  assert.equal(revokeRes.data.visit.callState.status, "CONNECTED");
+  assert.equal(revokeRes.data.visit.subtitles.length, 0);
+  assert.equal(revokeRes.data.visit.dialogues.length, 0);
+  assert.equal(revokeRes.data.visit.transcript, "");
+  assert.equal(revokeRes.data.visit.dialogueSummary, "");
+  assert.equal(revokeRes.data.visit.detectedLanguages.length, 0);
+  assert.equal(revokeRes.data.visit.soapDraft.subjective, "");
+
+  // Reload/poll from DB confirms purge persisted
+  const persisted = await Visit.findById(visitId);
+  assert.equal(persisted.subtitles.length, 0);
+  assert.equal(persisted.dialogueSummary, "");
+
+  // 8. Re-consent works and allows fresh turns + English SOAP approval + Archive download
+  const reconsent = await api(
+    `/api/patient-portal/visits/${visitId}/consent`,
+    { method: "POST", body: JSON.stringify({ granted: true }) },
+    patientToken
+  );
+  assert.equal(reconsent.data.visit.consentStatus, "GRANTED");
+
+  await api(
+    `/api/patient-portal/visits/${visitId}/text-turn`,
+    { method: "POST", body: JSON.stringify({ text: "मुझे दो दिन से बुखार है" }) },
+    patientToken
+  );
+
+  const approveRes = await api(
+    `/api/visits/${visitId}/soap/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        subjective: "Fever for two days.",
+        objective: "Teleconsult completed.",
+        assessment: "Viral fever.",
+        plan: "Rest and hydration.",
+        patientSummary: "Rest, hydrate, and monitor temperature.",
+      }),
+    },
+    doctorToken
+  );
+  assert.equal(approveRes.status, 200);
+  assert.equal(approveRes.data.visit.status, "APPROVED");
+
+  const archiveRes = await api(`/api/patient-portal/visits/${visitId}/soap-archive`, {}, patientToken);
+  assert.equal(archiveRes.status, 200);
+  assert.match(archiveRes.data, /ENGLISH SOAP NOTE/);
+
+  // 9. Hang up WebRTC call cleanly
+  const hangupRes = await api(
+    `/api/visits/${visitId}/call/hangup`,
+    { method: "POST", body: JSON.stringify({ callId }) },
+    doctorToken
+  );
+  assert.equal(hangupRes.status, 200);
+  assert.equal(hangupRes.data.callState.status, "ENDED");
+});

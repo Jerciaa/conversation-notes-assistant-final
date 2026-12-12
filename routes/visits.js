@@ -1,0 +1,471 @@
+const express = require("express");
+const multer = require("multer");
+const Visit = require("../models/Visit");
+const Patient = require("../models/Patient");
+const AuditLog = require("../models/AuditLog");
+const { authenticate, requireRole } = require("../middleware/auth");
+const {
+  SUPPORTED_LANGUAGES,
+  processConsultationTurn,
+  generateEnglishSoapNote,
+} = require("../services/aiService");
+const {
+  appendTurnToVisit,
+  translateVisitSubtitlesForTarget,
+  startCallOffer,
+  addIceCandidateToVisit,
+  endOrDeclineCall,
+  buildSoapArchiveText,
+} = require("../services/visitHelpers");
+
+const router = express.Router();
+
+// Memory-only multer storage: zero raw audio written to disk
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
+router.use(authenticate, requireRole("doctor", "admin"));
+
+router.get("/languages", (_req, res) => {
+  return res.json({ languages: SUPPORTED_LANGUAGES });
+});
+
+router.get("/patients", async (_req, res) => {
+  try {
+    const patients = await Patient.find().sort({ patientCode: 1 });
+    return res.json({ patients });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to load patients." });
+  }
+});
+
+router.get("/", async (req, res) => {
+  try {
+    const filter = req.user.role === "doctor" ? { doctorId: req.user._id } : {};
+    const visits = await Visit.find(filter)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender")
+      .sort({ updatedAt: -1 });
+    return res.json({ visits });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to load visits." });
+  }
+});
+
+router.post("/", async (req, res) => {
+  try {
+    const { patientId, visitType } = req.body || {};
+    if (!patientId) {
+      return res.status(400).json({ error: "patientId is required." });
+    }
+
+    const patient = await Patient.findById(patientId);
+    if (!patient) {
+      return res.status(404).json({ error: "Patient not found." });
+    }
+
+    const visit = await Visit.create({
+      doctorId: req.user._id,
+      patientId: patient._id,
+      visitType: visitType || "Primary Care Follow-up",
+      status: "IN_PROGRESS",
+      doctorConsent: true,
+      patientConsent: false,
+      consentStatus: "PENDING",
+    });
+
+    await AuditLog.create({
+      visitId: visit._id,
+      actorId: req.user._id,
+      actorRole: req.user.role,
+      action: "VISIT_CREATED",
+      details: { patientCode: patient.patientCode, visitType: visit.visitType },
+    });
+
+    const populated = await Visit.findById(visit._id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    return res.status(201).json({ visit: populated });
+  } catch (err) {
+    console.error("Create visit error:", err);
+    return res.status(500).json({ error: "Failed to create visit session." });
+  }
+});
+
+router.get("/:id", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found." });
+    }
+
+    const targetLanguage =
+      typeof req.query.targetLanguage === "string" ? req.query.targetLanguage.trim() : "en-IN";
+    const plain = visit.toObject();
+
+    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0 && targetLanguage !== "en-IN") {
+      plain.subtitles = await translateVisitSubtitlesForTarget(plain.subtitles, targetLanguage);
+    }
+
+    return res.json({ visit: plain });
+  } catch (err) {
+    return res.status(404).json({ error: "Not found" });
+  }
+});
+
+/**
+ * Dual-consent toggle / revoke by Doctor.
+ * Revoking immediately purges unapproved transcript, subtitles, dialogues, languages, and soapDraft,
+ * while keeping any active WebRTC call connected if desired.
+ */
+router.post("/:id/consent", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found." });
+    }
+
+    const granted = Boolean(req.body?.granted);
+    visit.doctorConsent = granted;
+    visit.syncConsentStatus(!granted);
+
+    if (!granted) {
+      visit.purgeUnapprovedData();
+    } else if (visit.status === "PURGED") {
+      visit.status = "IN_PROGRESS";
+    }
+
+    await visit.save();
+
+    await AuditLog.create({
+      visitId: visit._id,
+      actorId: req.user._id,
+      actorRole: "doctor",
+      action: granted ? "DOCTOR_CONSENT_GRANTED" : "DOCTOR_CONSENT_REVOKED_PURGED",
+      details: { consentStatus: visit.consentStatus },
+    });
+
+    return res.json({ visit });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to update doctor consent." });
+  }
+});
+
+/**
+ * Withdraw & Purge Visit: revokes both consents, purges all unapproved buffers/data, marks PURGED.
+ */
+router.post("/:id/withdraw-purge", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found." });
+    }
+
+    visit.doctorConsent = false;
+    visit.patientConsent = false;
+    visit.syncConsentStatus(true);
+    visit.purgeUnapprovedData();
+    visit.status = "PURGED";
+    await visit.save();
+
+    await AuditLog.create({
+      visitId: visit._id,
+      actorId: req.user._id,
+      actorRole: "doctor",
+      action: "VISIT_WITHDRAWN_AND_PURGED",
+      details: { zeroStoragePurgedAt: visit.zeroStoragePurgedAt },
+    });
+
+    return res.json({ visit });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to purge visit." });
+  }
+});
+
+/**
+ * WebRTC Signaling (Doctor side): offer, ice-candidate, hangup
+ */
+router.post("/:id/call/offer", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id);
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+
+    const callState = await startCallOffer(visit, {
+      initiatedBy: "doctor",
+      offer: req.body?.offer,
+      callId: req.body?.callId,
+    });
+
+    await AuditLog.create({
+      visitId: visit._id,
+      actorId: req.user._id,
+      actorRole: "doctor",
+      action: "WEBRTC_CALL_OFFERED",
+      details: { callId: callState.callId },
+    });
+
+    return res.json({ callState });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || "Failed to send call offer." });
+  }
+});
+
+router.post("/:id/call/ice-candidate", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id);
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+
+    const callState = await addIceCandidateToVisit(visit, {
+      senderRole: "doctor",
+      candidate: req.body?.candidate,
+      callId: req.body?.callId,
+    });
+
+    return res.json({ callState });
+  } catch (err) {
+    return res.status(400).json({ error: err.message || "Failed to add ICE candidate." });
+  }
+});
+
+router.post("/:id/call/hangup", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id);
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+
+    const callState = await endOrDeclineCall(visit, {
+      endedBy: "doctor",
+      mode: "ENDED",
+      callId: req.body?.callId,
+    });
+
+    await AuditLog.create({
+      visitId: visit._id,
+      actorId: req.user._id,
+      actorRole: "doctor",
+      action: "WEBRTC_CALL_ENDED",
+      details: { endedBy: "doctor", callId: callState.callId },
+    });
+
+    return res.json({ callState });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to end call." });
+  }
+});
+
+/**
+ * Doctor Speech Turn (In-Memory Audio -> Sarvam AI STT/LID/Translation -> Immediate Buffer Wipe)
+ */
+router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) {
+      return res.status(404).json({ error: "Visit not found." });
+    }
+
+    if (visit.consentStatus !== "GRANTED") {
+      return res.status(403).json({
+        error: "Dual consent is not active. Audio discarded with zero storage.",
+      });
+    }
+
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      return res.status(400).json({ error: "Audio file buffer is required." });
+    }
+
+    const speakerRole = req.body?.speakerRole === "patient" ? "patient" : "doctor";
+    const targetLanguage = req.body?.targetLanguage || "en-IN";
+    const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
+
+    const turn = await processConsultationTurn({
+      audioBuffer: req.file.buffer,
+      mimeType: req.file.mimetype,
+      filename: req.file.originalname,
+      speakerRole,
+      targetLanguage,
+      previousSpeakerLanguage,
+    });
+
+    if (!turn) {
+      return res.status(200).json({ visit, skipped: true });
+    }
+
+    await appendTurnToVisit(visit, turn);
+    await visit.save();
+
+    return res.json({ visit, turn });
+  } catch (err) {
+    console.error("Doctor audio-turn error:", err);
+    return res.status(500).json({ error: err.message || "Audio processing failed." });
+  } finally {
+    // Strictly zero raw audio buffer retention in memory
+    if (req.file && Buffer.isBuffer(req.file.buffer)) {
+      req.file.buffer.fill(0);
+      req.file.buffer = null;
+    }
+  }
+});
+
+/**
+ * Doctor Text Turn (processed through Sarvam AI LID + Translation when testing without mic)
+ */
+router.post("/:id/text-turn", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+
+    if (visit.consentStatus !== "GRANTED") {
+      return res.status(403).json({
+        error: "Dual consent is not active. Dialogue is not stored while consent is off.",
+      });
+    }
+
+    const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    if (!text) return res.status(400).json({ error: "Text is required." });
+
+    const speakerRole = req.body?.speakerRole === "patient" ? "patient" : "doctor";
+    const targetLanguage = req.body?.targetLanguage || "en-IN";
+    const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
+
+    const turn = await processConsultationTurn({
+      text,
+      speakerRole,
+      targetLanguage,
+      previousSpeakerLanguage,
+    });
+
+    await appendTurnToVisit(visit, turn);
+    await visit.save();
+
+    return res.json({ visit, turn });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || "Failed to process text turn." });
+  }
+});
+
+/**
+ * Generate / Refresh English SOAP Draft via Sarvam AI
+ */
+router.post("/:id/soap/generate", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+    if (visit.consentStatus !== "GRANTED") {
+      return res.status(403).json({ error: "Dual consent must be granted to generate SOAP notes." });
+    }
+
+    const soap = await generateEnglishSoapNote(visit.dialogues, visit.visitType);
+    visit.soapDraft = {
+      subjective: soap.subjective,
+      objective: soap.objective,
+      assessment: soap.assessment,
+      plan: soap.plan,
+    };
+    if (visit.status === "IN_PROGRESS") {
+      visit.status = "PENDING_REVIEW";
+    }
+    visit.markModified("soapDraft");
+    await visit.save();
+
+    return res.json({ visit, patientSummarySuggestion: soap.patientSummary });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to generate English SOAP note." });
+  }
+});
+
+/**
+ * Save SOAP draft edits or Approve final English SOAP & Patient Summary
+ */
+router.post("/:id/soap/approve", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+    if (visit.consentStatus !== "GRANTED") {
+      return res.status(403).json({ error: "Cannot approve SOAP when dual consent is not granted." });
+    }
+
+    const { subjective, objective, assessment, plan, patientSummary, approve } = req.body || {};
+
+    visit.soapDraft = {
+      subjective: subjective ?? visit.soapDraft?.subjective ?? "",
+      objective: objective ?? visit.soapDraft?.objective ?? "",
+      assessment: assessment ?? visit.soapDraft?.assessment ?? "",
+      plan: plan ?? visit.soapDraft?.plan ?? "",
+    };
+    visit.markModified("soapDraft");
+
+    if (approve !== false) {
+      visit.approvedSoap = {
+        subjective: visit.soapDraft.subjective,
+        objective: visit.soapDraft.objective,
+        assessment: visit.soapDraft.assessment,
+        plan: visit.soapDraft.plan,
+        patientSummary:
+          typeof patientSummary === "string" && patientSummary.trim()
+            ? patientSummary.trim()
+            : visit.soapDraft.plan,
+        approvedAt: new Date(),
+        approvedBy: req.user.name,
+      };
+      visit.status = "APPROVED";
+      visit.markModified("approvedSoap");
+    }
+
+    await visit.save();
+
+    await AuditLog.create({
+      visitId: visit._id,
+      actorId: req.user._id,
+      actorRole: "doctor",
+      action: approve !== false ? "SOAP_APPROVED" : "SOAP_DRAFT_SAVED",
+      details: { status: visit.status },
+    });
+
+    return res.json({ visit });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to save or approve SOAP note." });
+  }
+});
+
+router.get("/:id/soap-archive", async (req, res) => {
+  try {
+    const visit = await Visit.findById(req.params.id)
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+
+    const archiveText = buildSoapArchiveText(visit);
+    const fileSlug = (visit.patientId?.patientCode || visit._id).toString().replace(/[^a-zA-Z0-9_-]/g, "_");
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="SOAP_Archive_${fileSlug}.txt"`);
+    return res.send(archiveText);
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to generate SOAP archive." });
+  }
+});
+
+module.exports = router;
