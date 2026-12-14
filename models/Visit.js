@@ -52,7 +52,7 @@ const visitSchema = new mongoose.Schema(
     visitType: { type: String, default: "Primary Care Follow-up" },
     status: {
       type: String,
-      enum: ["IN_PROGRESS", "PENDING_REVIEW", "APPROVED", "PURGED"],
+      enum: ["IN_PROGRESS", "PENDING_REVIEW", "APPROVED", "REJECTED", "PURGED"],
       default: "IN_PROGRESS",
     },
 

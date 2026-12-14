@@ -481,4 +481,37 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   );
   assert.equal(hangupRes.status, 200);
   assert.equal(hangupRes.data.callState.status, "ENDED");
+
+  // 10. Create another visit, verify unapproved logs are hidden in Patient Portal history, and test Reject Note
+  const visit2Res = await api(
+    "/api/visits",
+    {
+      method: "POST",
+      body: JSON.stringify({ patientId: arjun._id, visitType: "Medication Check" }),
+    },
+    doctorToken
+  );
+  const visit2Id = visit2Res.data.visit._id;
+  await api(`/api/visits/${visit2Id}/consent`, { method: "POST", body: JSON.stringify({ granted: true }) }, doctorToken);
+  await api(`/api/patient-portal/visits/${visit2Id}/consent`, { method: "POST", body: JSON.stringify({ granted: true }) }, patientToken);
+  await api(
+    `/api/visits/${visit2Id}/text-turn`,
+    { method: "POST", body: JSON.stringify({ text: "Check blood pressure.", speakerRole: "doctor" }) },
+    doctorToken
+  );
+
+  // Patient Portal list should NOT expose unapproved draft/logs when call is not CONNECTED and note is not APPROVED
+  const patListRes = await api("/api/patient-portal/visits", {}, patientToken);
+  const v2InPat = patListRes.data.visits.find((v) => v._id === visit2Id);
+  assert.equal(v2InPat.subtitles.length, 0);
+  assert.equal(v2InPat.dialogueSummary, "");
+  assert.equal(v2InPat.soapDraft.subjective, "");
+
+  // Doctor rejects note -> status REJECTED and all notes wiped
+  const rejectRes = await api(`/api/visits/${visit2Id}/soap/reject`, { method: "POST" }, doctorToken);
+  assert.equal(rejectRes.status, 200);
+  assert.equal(rejectRes.data.visit.status, "REJECTED");
+  assert.equal(rejectRes.data.visit.subtitles.length, 0);
+  assert.equal(rejectRes.data.visit.dialogueSummary, "");
+  assert.equal(rejectRes.data.visit.soapDraft.subjective, "");
 });

@@ -512,6 +512,32 @@ export default function DoctorWorkspace({ user, onLogout }) {
     }
   };
 
+  const handleRejectSoap = async () => {
+    if (!activeVisit) return;
+    setLoadingAction(true);
+    setErrorMsg("");
+    try {
+      const res = await apiRequest(`/api/visits/${activeVisit._id}/soap/reject`, {
+        method: "POST",
+      });
+      setActiveVisit(res.visit);
+      setSoapFields({
+        subjective: "",
+        objective: "",
+        assessment: "",
+        plan: "",
+        patientSummary: "",
+        followUpDate: "",
+      });
+      setNotice("Note rejected and discarded. Only the consultation call record is kept.");
+      loadInitialData();
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setLoadingAction(false);
+    }
+  };
+
   const handleDownloadArchive = async () => {
     if (!activeVisit) return;
     try {
@@ -526,7 +552,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
   const statusPillClass = (status) => {
     if (status === "APPROVED") return "pill pill-green";
-    if (status === "PURGED") return "pill pill-red";
+    if (status === "PURGED" || status === "REJECTED") return "pill pill-red";
     return "pill pill-purple";
   };
 
@@ -734,8 +760,10 @@ export default function DoctorWorkspace({ user, onLogout }) {
                           <span className={statusPillClass(v.status)}>{v.status}</span>
                         </div>
                         <div className="visit-item-meta">
-                          {v.visitType} · Dual Consent: {v.consentStatus}
-                          {v.followUpDate ? ` · Follow-up: ${v.followUpDate}` : ""}
+                          {v.visitType} · {new Date(v.createdAt).toLocaleDateString()}
+                          {v.status === "APPROVED" && v.followUpDate
+                            ? ` · Follow-up: ${v.followUpDate}`
+                            : ""}
                         </div>
                       </button>
                     ))
@@ -1080,21 +1108,34 @@ export default function DoctorWorkspace({ user, onLogout }) {
                 </div>
 
                 {/* Role-Labeled Dialogue Summary (Strictly English Only, Read-Only) */}
-                <div className="card">
-                  <div className="card-title-row">
-                    <h3 className="card-title">
-                      <FileText size={17} color="#6d28d9" />
-                      Role-Labeled Dialogue Summary (English Only · Read-Only)
-                    </h3>
-                    <span className="pill pill-purple">Non-Editable</span>
-                  </div>
+                {(activeVisit.status === "APPROVED" ||
+                  (activeVisit.consentStatus === "GRANTED" &&
+                    activeVisit.status !== "REJECTED" &&
+                    activeVisit.status !== "PURGED")) && (
+                  <div className="card">
+                    <div className="card-title-row">
+                      <h3 className="card-title">
+                        <FileText size={17} color="#6d28d9" />
+                        Role-Labeled Dialogue Summary (English Only · Read-Only)
+                      </h3>
+                      <span className="pill pill-purple">Non-Editable</span>
+                    </div>
 
-                  <div className="dialogue-box">
-                    {activeVisit.consentStatus === "GRANTED" && activeVisit.dialogueSummary
-                      ? activeVisit.dialogueSummary
-                      : "Doctor: ...\nPatient: ..."}
+                    <div className="dialogue-box">
+                      {activeVisit.dialogueSummary
+                        ? activeVisit.dialogueSummary
+                        : "Doctor: ...\nPatient: ..."}
+                    </div>
                   </div>
-                </div>
+                )}
+
+                {(activeVisit.status === "REJECTED" || activeVisit.status === "PURGED") &&
+                  callStatus !== "CONNECTED" && (
+                    <div className="banner banner-purple">
+                      Consultation call recorded. Unapproved/rejected notes were discarded (only
+                      edited and approved notes are stored).
+                    </div>
+                  )}
 
                 {/* English Clinical SOAP Note */}
                 <div className="card">
@@ -1197,7 +1238,15 @@ export default function DoctorWorkspace({ user, onLogout }) {
                     />
                   </div>
 
-                  <div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end" }}>
+                  <div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end", gap: 10, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={handleRejectSoap}
+                      disabled={loadingAction}
+                    >
+                      <Trash2 size={15} /> Reject Note
+                    </button>
                     <button
                       type="button"
                       className="btn btn-primary"

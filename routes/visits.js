@@ -546,6 +546,61 @@ router.post("/:id/soap/approve", async (req, res) => {
   }
 });
 
+/**
+ * Reject SOAP note: discards unapproved draft/approved notes & dialogue logs,
+ * keeping only the consultation call record with status REJECTED.
+ */
+router.post("/:id/soap/reject", async (req, res) => {
+  try {
+    const updated = await Visit.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          status: "REJECTED",
+          transcript: "",
+          dialogueSummary: "",
+          subtitles: [],
+          dialogues: [],
+          detectedLanguages: [],
+          lastSpeakerLanguages: { doctor: null, patient: null },
+          followUpDate: "",
+          followUpNotes: "",
+          soapDraft: { subjective: "", objective: "", assessment: "", plan: "" },
+          approvedSoap: {
+            subjective: "",
+            objective: "",
+            assessment: "",
+            plan: "",
+            patientSummary: "",
+            approvedAt: null,
+            approvedBy: "",
+          },
+          zeroStoragePurgedAt: new Date(),
+        },
+      },
+      { new: true }
+    )
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!updated) {
+      return res.status(404).json({ error: "Visit not found." });
+    }
+
+    await AuditLog.create({
+      visitId: updated._id,
+      actorId: req.user._id,
+      actorRole: "doctor",
+      action: "SOAP_REJECTED",
+      details: { status: updated.status },
+    });
+
+    return res.json({ visit: updated });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to reject SOAP note." });
+  }
+});
+
 router.get("/:id/soap-archive", async (req, res) => {
   try {
     const visit = await Visit.findById(req.params.id)

@@ -67,7 +67,22 @@ router.get("/visits", async (req, res) => {
       .populate("patientId", "name patientCode availabilityStatus age gender")
       .sort({ updatedAt: -1 });
 
-    return res.json({ visits });
+    // Only expose approved SOAP/summary details or active live-call fields;
+    // unapproved/rejected visits show only call-occurrence history metadata.
+    const sanitized = visits.map((v) => {
+      const plain = v.toObject();
+      if (plain.status !== "APPROVED" && plain.callState?.status !== "CONNECTED") {
+        plain.subtitles = [];
+        plain.dialogues = [];
+        plain.dialogueSummary = "";
+        plain.transcript = "";
+        plain.soapDraft = { subjective: "", objective: "", assessment: "", plan: "" };
+        plain.approvedSoap = {};
+      }
+      return plain;
+    });
+
+    return res.json({ visits: sanitized });
   } catch (err) {
     return res.status(500).json({ error: "Failed to load patient visits." });
   }
@@ -82,7 +97,14 @@ router.get("/visits/:id", async (req, res) => {
       typeof req.query.targetLanguage === "string" ? req.query.targetLanguage.trim() : "auto";
     const plain = visit.toObject();
 
-    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
+    if (plain.status !== "APPROVED" && plain.callState?.status !== "CONNECTED") {
+      plain.subtitles = [];
+      plain.dialogues = [];
+      plain.dialogueSummary = "";
+      plain.transcript = "";
+      plain.soapDraft = { subjective: "", objective: "", assessment: "", plan: "" };
+      plain.approvedSoap = {};
+    } else if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
       plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage, "patient");
     }
 
