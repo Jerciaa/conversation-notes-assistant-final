@@ -83,12 +83,37 @@ router.get("/visits/:id", async (req, res) => {
     const plain = visit.toObject();
 
     if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
-      plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage);
+      plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage, "patient");
     }
 
     return res.json({ visit: plain });
   } catch (err) {
     return res.status(500).json({ error: "Failed to load visit." });
+  }
+});
+
+router.post("/visits/:id/preferred-language", async (req, res) => {
+  try {
+    const { visit, errorStatus, error } = await resolvePatientVisit(req, req.params.id);
+    if (error) return res.status(errorStatus).json({ error });
+
+    const language =
+      typeof req.body?.language === "string" ? req.body.language.trim() : "auto";
+    const updated = await Visit.findByIdAndUpdate(
+      visit._id,
+      { $set: { patientPreferredLanguage: language || "auto" } },
+      { new: true }
+    )
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    const plain = updated.toObject();
+    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
+      plain.subtitles = await translateVisitSubtitlesForTarget(updated, language, "patient");
+    }
+    return res.json({ visit: plain });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to save patient preferred language." });
   }
 });
 
@@ -238,7 +263,11 @@ router.post("/visits/:id/audio-turn", upload.single("audio"), async (req, res) =
     const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.patient || null;
     const partnerLanguage =
-      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
+      visit.doctorPreferredLanguage && visit.doctorPreferredLanguage !== "auto"
+        ? visit.doctorPreferredLanguage
+        : visit.lastSpeakerLanguages?.doctor ||
+          [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") ||
+          null;
 
     const turn = await processConsultationTurn({
       audioBuffer: req.file.buffer,
@@ -262,7 +291,11 @@ router.post("/visits/:id/audio-turn", upload.single("audio"), async (req, res) =
     }
 
     const plainVisit = updatedVisit.toObject();
-    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(
+      updatedVisit,
+      targetLanguage,
+      "patient"
+    );
     return res.json({ visit: plainVisit, turn });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Audio turn processing failed." });
@@ -291,7 +324,11 @@ router.post("/visits/:id/text-turn", async (req, res) => {
     const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.patient || null;
     const partnerLanguage =
-      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
+      visit.doctorPreferredLanguage && visit.doctorPreferredLanguage !== "auto"
+        ? visit.doctorPreferredLanguage
+        : visit.lastSpeakerLanguages?.doctor ||
+          [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") ||
+          null;
 
     const turn = await processConsultationTurn({
       text,
@@ -309,7 +346,11 @@ router.post("/visits/:id/text-turn", async (req, res) => {
     }
 
     const plainVisit = updatedVisit.toObject();
-    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(
+      updatedVisit,
+      targetLanguage,
+      "patient"
+    );
     return res.json({ visit: plainVisit, turn });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Failed to process patient text turn." });

@@ -61,7 +61,7 @@ function installSarvamFetchMock() {
       if (target === "ta-IN") {
         translated_text = "இன்று உங்களுக்கு என்ன பிரச்சனை? (Tamil)";
       } else if (target === "hi-IN") {
-        translated_text = "आज आपको क्या तकलीफ है? (Hindi)";
+        translated_text = "कल से शरीर में दर्द भी है। (Hindi)";
       } else if (target === "ml-IN") {
         translated_text = "ഇന്ന് നിങ്ങൾക്ക് എന്താണ് ബുദ്ധിമുട്ട്? (Malayalam)";
       } else if (input.includes("बुखार")) {
@@ -379,6 +379,41 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.equal(autoSubRes.data.visit.subtitles[0].targetLanguage, "ml-IN");
   assert.match(autoSubRes.data.visit.subtitles[0].translatedText, /Malayalam/);
 
+  // Verify Hindi <-> Tamil direct any-language translation when Doctor prefers Hindi and Patient prefers Tamil
+  await api(
+    `/api/visits/${visitId}/preferred-language`,
+    { method: "POST", body: JSON.stringify({ language: "hi-IN" }) },
+    doctorToken
+  );
+  await api(
+    `/api/patient-portal/visits/${visitId}/preferred-language`,
+    { method: "POST", body: JSON.stringify({ language: "ta-IN" }) },
+    patientToken
+  );
+
+  const hiToTaTurn = await api(
+    `/api/visits/${visitId}/text-turn`,
+    {
+      method: "POST",
+      body: JSON.stringify({ text: "आपको कब से बुखार है?", speakerRole: "doctor" }),
+    },
+    doctorToken
+  );
+  assert.equal(hiToTaTurn.status, 200);
+  assert.equal(hiToTaTurn.data.turn.detectedLanguage, "hi-IN");
+  const docHiSub = hiToTaTurn.data.visit.subtitles[hiToTaTurn.data.visit.subtitles.length - 1];
+  assert.equal(docHiSub.targetLanguage, "ta-IN");
+  assert.match(docHiSub.translatedText, /Tamil/);
+
+  const taToHiRes = await api(
+    `/api/visits/${visitId}?targetLanguage=hi-IN`,
+    {},
+    doctorToken
+  );
+  const patTaSub = taToHiRes.data.visit.subtitles.find((s) => s.speakerRole === "patient");
+  assert.equal(patTaSub.targetLanguage, "hi-IN");
+  assert.match(patTaSub.translatedText, /Hindi/);
+
   // 7. Revoke consent while call stays CONNECTED -> zero-storage purge persists across polls
   const revokeRes = await api(
     `/api/patient-portal/visits/${visitId}/consent`,
@@ -424,16 +459,19 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
         assessment: "Viral fever.",
         plan: "Rest and hydration.",
         patientSummary: "Rest, hydrate, and monitor temperature.",
+        followUpDate: "2026-12-21",
       }),
     },
     doctorToken
   );
   assert.equal(approveRes.status, 200);
   assert.equal(approveRes.data.visit.status, "APPROVED");
+  assert.equal(approveRes.data.visit.followUpDate, "2026-12-21");
 
   const archiveRes = await api(`/api/patient-portal/visits/${visitId}/soap-archive`, {}, patientToken);
   assert.equal(archiveRes.status, 200);
   assert.match(archiveRes.data, /ENGLISH SOAP NOTE/);
+  assert.match(archiveRes.data, /2026-12-21/);
 
   // 9. Hang up WebRTC call cleanly
   const hangupRes = await api(

@@ -94,6 +94,10 @@ const visitSchema = new mongoose.Schema(
       doctor: { type: String, default: null },
       patient: { type: String, default: null },
     },
+    doctorPreferredLanguage: { type: String, default: "auto" },
+    patientPreferredLanguage: { type: String, default: "auto" },
+    followUpDate: { type: String, default: "" },
+    followUpNotes: { type: String, default: "" },
     soapDraft: { type: soapFieldsSchema, default: () => ({}) },
 
     approvedSoap: {
@@ -131,6 +135,8 @@ visitSchema.methods.purgeUnapprovedData = function purgeUnapprovedData() {
   this.dialogues = [];
   this.detectedLanguages = [];
   this.lastSpeakerLanguages = { doctor: null, patient: null };
+  this.followUpDate = "";
+  this.followUpNotes = "";
   this.soapDraft = { subjective: "", objective: "", assessment: "", plan: "" };
   this.zeroStoragePurgedAt = new Date();
 

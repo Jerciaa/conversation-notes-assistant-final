@@ -338,6 +338,19 @@ async function processConsultationTurn({
   };
 }
 
+function extractFollowUpFromText(text = "") {
+  if (!text || typeof text !== "string") return "";
+  const isoMatch = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+  if (isoMatch) return isoMatch[1];
+  const phraseMatch = text.match(
+    /\b(?:follow[\s-]?up|next\s+(?:visit|consultation|appointment)|review|return)\s+(?:in|after|on)\s+([a-zA-Z0-9,\s-]{2,28})/i
+  );
+  if (phraseMatch) {
+    return phraseMatch[1].replace(/[.;].*$/, "").trim();
+  }
+  return "";
+}
+
 function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care Follow-up") {
   const patientTurns = dialogues
     .filter((d) => d.speakerRole === "patient")
@@ -359,7 +372,7 @@ function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care
   }`;
   const assessment =
     patientTurns.length > 0
-      ? `Clinical evaluation for reported concerns: ${patientTurns[0]}`
+      ? `Clinical evaluation for reported concerns: ${patientTurns.join(" ")}`
       : "Pending clinical assessment.";
   const plan =
     doctorTurns.length > 0
@@ -371,12 +384,15 @@ function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care
       ? `Summary of your ${visitType}: ${plan}`
       : "Consultation notes will appear here after clinical review.";
 
+  const followUpDate = extractFollowUpFromText(plan);
+
   return {
     subjective,
     objective,
     assessment,
     plan,
     patientSummary,
+    followUpDate,
   };
 }
 
@@ -392,6 +408,7 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
       assessment: "",
       plan: "",
       patientSummary: "",
+      followUpDate: "",
     };
   }
 
@@ -414,16 +431,16 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
       body: JSON.stringify({
         model: SARVAM_CHAT_MODEL,
         temperature: 0.2,
-        max_tokens: 700,
+        max_tokens: 750,
         messages: [
           {
             role: "system",
             content:
-              "You are a clinical documentation assistant. Convert the consultation dialogue into a concise English SOAP note JSON object with exact keys: subjective, objective, assessment, plan, patientSummary. Respond with valid JSON only.",
+              "You are a clinical documentation assistant. Convert the consultation dialogue into a clear, accurate clinical SOAP note written STRICTLY in English. Return a valid JSON object ONLY with exact keys: subjective, objective, assessment, plan, patientSummary, followUpDate (string with any mentioned follow-up date or timeframe in English, or empty string '' if none mentioned).",
           },
           {
             role: "user",
-            content: `Visit Type: ${visitType}\n\nDialogue:\n${roleLabeledEnglish}`,
+            content: `Visit Type: ${visitType}\n\nDialogue (English):\n${roleLabeledEnglish}`,
           },
         ],
       }),
@@ -449,6 +466,7 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
       assessment: String(parsed.assessment || fallback.assessment).trim(),
       plan: String(parsed.plan || fallback.plan).trim(),
       patientSummary: String(parsed.patientSummary || fallback.patientSummary).trim(),
+      followUpDate: String(parsed.followUpDate || fallback.followUpDate || "").trim(),
     };
   } catch (err) {
     console.warn("Sarvam SOAP generation fallback used:", err.message);

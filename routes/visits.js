@@ -132,12 +132,36 @@ router.get("/:id", async (req, res) => {
     const plain = visit.toObject();
 
     if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
-      plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage);
+      plain.subtitles = await translateVisitSubtitlesForTarget(visit, targetLanguage, "doctor");
     }
 
     return res.json({ visit: plain });
   } catch (err) {
     return res.status(404).json({ error: "Not found" });
+  }
+});
+
+router.post("/:id/preferred-language", async (req, res) => {
+  try {
+    const language =
+      typeof req.body?.language === "string" ? req.body.language.trim() : "auto";
+    const visit = await Visit.findByIdAndUpdate(
+      req.params.id,
+      { $set: { doctorPreferredLanguage: language || "auto" } },
+      { new: true }
+    )
+      .populate("doctorId", "name email specialty role")
+      .populate("patientId", "name patientCode availabilityStatus age gender");
+
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+
+    const plain = visit.toObject();
+    if (plain.consentStatus === "GRANTED" && plain.subtitles?.length > 0) {
+      plain.subtitles = await translateVisitSubtitlesForTarget(visit, language, "doctor");
+    }
+    return res.json({ visit: plain });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to save preferred language." });
   }
 });
 
@@ -295,7 +319,11 @@ router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
     const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
     const partnerLanguage =
-      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
+      visit.patientPreferredLanguage && visit.patientPreferredLanguage !== "auto"
+        ? visit.patientPreferredLanguage
+        : visit.lastSpeakerLanguages?.patient ||
+          [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") ||
+          null;
 
     const turn = await processConsultationTurn({
       audioBuffer: req.file.buffer,
@@ -319,7 +347,11 @@ router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
     }
 
     const plainVisit = updatedVisit.toObject();
-    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(
+      updatedVisit,
+      targetLanguage,
+      "doctor"
+    );
     return res.json({ visit: plainVisit, turn });
   } catch (err) {
     console.error("Doctor audio-turn error:", err);
@@ -358,7 +390,11 @@ router.post("/:id/text-turn", async (req, res) => {
     const targetLanguage = req.body?.targetLanguage || "auto";
     const previousSpeakerLanguage = visit.lastSpeakerLanguages?.[speakerRole] || null;
     const partnerLanguage =
-      [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") || null;
+      visit.patientPreferredLanguage && visit.patientPreferredLanguage !== "auto"
+        ? visit.patientPreferredLanguage
+        : visit.lastSpeakerLanguages?.patient ||
+          [...(visit.detectedLanguages || [])].reverse().find((l) => l && l !== "en-IN") ||
+          null;
 
     const turn = await processConsultationTurn({
       text,
@@ -376,7 +412,11 @@ router.post("/:id/text-turn", async (req, res) => {
     }
 
     const plainVisit = updatedVisit.toObject();
-    plainVisit.subtitles = await translateVisitSubtitlesForTarget(updatedVisit, targetLanguage);
+    plainVisit.subtitles = await translateVisitSubtitlesForTarget(
+      updatedVisit,
+      targetLanguage,
+      "doctor"
+    );
     return res.json({ visit: plainVisit, turn });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Failed to process text turn." });
@@ -408,6 +448,7 @@ router.post("/:id/soap/generate", async (req, res) => {
             assessment: soap.assessment,
             plan: soap.plan,
           },
+          ...(soap.followUpDate ? { followUpDate: soap.followUpDate } : {}),
           ...(visit.status === "IN_PROGRESS" ? { status: "PENDING_REVIEW" } : {}),
         },
       },
@@ -416,7 +457,11 @@ router.post("/:id/soap/generate", async (req, res) => {
       .populate("doctorId", "name email specialty role")
       .populate("patientId", "name patientCode availabilityStatus age gender");
 
-    return res.json({ visit: updated || visit, patientSummarySuggestion: soap.patientSummary });
+    return res.json({
+      visit: updated || visit,
+      patientSummarySuggestion: soap.patientSummary,
+      followUpSuggestion: soap.followUpDate || "",
+    });
   } catch (err) {
     return res.status(500).json({ error: "Failed to generate English SOAP note." });
   }
@@ -436,7 +481,16 @@ router.post("/:id/soap/approve", async (req, res) => {
       return res.status(403).json({ error: "Cannot approve SOAP when dual consent is not granted." });
     }
 
-    const { subjective, objective, assessment, plan, patientSummary, approve } = req.body || {};
+    const {
+      subjective,
+      objective,
+      assessment,
+      plan,
+      patientSummary,
+      followUpDate,
+      followUpNotes,
+      approve,
+    } = req.body || {};
 
     const nextDraft = {
       subjective: subjective ?? visit.soapDraft?.subjective ?? "",
@@ -445,7 +499,11 @@ router.post("/:id/soap/approve", async (req, res) => {
       plan: plan ?? visit.soapDraft?.plan ?? "",
     };
 
-    const setPayload = { soapDraft: nextDraft };
+    const setPayload = {
+      soapDraft: nextDraft,
+      ...(typeof followUpDate === "string" ? { followUpDate: followUpDate.trim() } : {}),
+      ...(typeof followUpNotes === "string" ? { followUpNotes: followUpNotes.trim() } : {}),
+    };
     if (approve !== false) {
       setPayload.approvedSoap = {
         subjective: nextDraft.subjective,

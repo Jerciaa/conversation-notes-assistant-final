@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Calendar,
   CheckCircle2,
   Download,
   FileText,
@@ -29,18 +30,19 @@ const VISIT_TYPES = [
   "Medication Check",
 ];
 
-const BILINGUAL_PAIRS = [
-  { code: "auto", label: "Auto Bilingual (English ⇄ Detected Language)" },
-  { code: "ta-IN", label: "English ⇄ Tamil (ta-IN)" },
-  { code: "hi-IN", label: "English ⇄ Hindi (hi-IN)" },
-  { code: "ml-IN", label: "English ⇄ Malayalam (ml-IN)" },
-  { code: "te-IN", label: "English ⇄ Telugu (te-IN)" },
-  { code: "kn-IN", label: "English ⇄ Kannada (kn-IN)" },
-  { code: "bn-IN", label: "English ⇄ Bengali (bn-IN)" },
-  { code: "mr-IN", label: "English ⇄ Marathi (mr-IN)" },
-  { code: "gu-IN", label: "English ⇄ Gujarati (gu-IN)" },
-  { code: "pa-IN", label: "English ⇄ Punjabi (pa-IN)" },
-  { code: "od-IN", label: "English ⇄ Odia (od-IN)" },
+const PREFERRED_LANGUAGES = [
+  { code: "auto", label: "Auto (Detect from Speech)" },
+  { code: "en-IN", label: "English (en-IN)" },
+  { code: "hi-IN", label: "Hindi (hi-IN)" },
+  { code: "ta-IN", label: "Tamil (ta-IN)" },
+  { code: "ml-IN", label: "Malayalam (ml-IN)" },
+  { code: "te-IN", label: "Telugu (te-IN)" },
+  { code: "kn-IN", label: "Kannada (kn-IN)" },
+  { code: "bn-IN", label: "Bengali (bn-IN)" },
+  { code: "mr-IN", label: "Marathi (mr-IN)" },
+  { code: "gu-IN", label: "Gujarati (gu-IN)" },
+  { code: "pa-IN", label: "Punjabi (pa-IN)" },
+  { code: "od-IN", label: "Odia (od-IN)" },
 ];
 
 export default function DoctorWorkspace({ user, onLogout }) {
@@ -67,7 +69,9 @@ export default function DoctorWorkspace({ user, onLogout }) {
     assessment: "",
     plan: "",
     patientSummary: "",
+    followUpDate: "",
   });
+  const [sidebarTab, setSidebarTab] = useState("recent");
 
   // Manual single-turn Mic Capture (when not using auto call captions)
   const [isCapturingMic, setIsCapturingMic] = useState(false);
@@ -220,12 +224,26 @@ export default function DoctorWorkspace({ user, onLogout }) {
   // Keep English SOAP draft editor synced with activeVisit and cleared on consent purge
   useEffect(() => {
     if (!activeVisit) {
-      setSoapFields({ subjective: "", objective: "", assessment: "", plan: "", patientSummary: "" });
+      setSoapFields({
+        subjective: "",
+        objective: "",
+        assessment: "",
+        plan: "",
+        patientSummary: "",
+        followUpDate: "",
+      });
       return;
     }
 
     if (activeVisit.consentStatus !== "GRANTED" && activeVisit.status !== "APPROVED") {
-      setSoapFields({ subjective: "", objective: "", assessment: "", plan: "", patientSummary: "" });
+      setSoapFields({
+        subjective: "",
+        objective: "",
+        assessment: "",
+        plan: "",
+        patientSummary: "",
+        followUpDate: "",
+      });
       return;
     }
 
@@ -240,11 +258,13 @@ export default function DoctorWorkspace({ user, onLogout }) {
       assessment: src.assessment || "",
       plan: src.plan || "",
       patientSummary: activeVisit.approvedSoap?.patientSummary || prev.patientSummary || "",
+      followUpDate: activeVisit.followUpDate || prev.followUpDate || "",
     }));
   }, [
     activeVisit?._id,
     activeVisit?.consentStatus,
     activeVisit?.zeroStoragePurgedAt,
+    activeVisit?.followUpDate,
     activeVisit?.soapDraft?.subjective,
     activeVisit?.soapDraft?.objective,
     activeVisit?.soapDraft?.assessment,
@@ -259,6 +279,20 @@ export default function DoctorWorkspace({ user, onLogout }) {
         .catch((err) => setErrorMsg(err.message));
     }
   }, [activeTab]);
+
+  const handlePreferredLanguageChange = async (nextLang) => {
+    setTargetLanguage(nextLang);
+    if (!activeVisit?._id) return;
+    try {
+      const res = await apiRequest(`/api/visits/${activeVisit._id}/preferred-language`, {
+        method: "POST",
+        body: JSON.stringify({ language: nextLang }),
+      });
+      if (res?.visit) setActiveVisit(res.visit);
+    } catch {
+      // non-fatal
+    }
+  };
 
   const handleStartVisit = async () => {
     if (!newPatientId) return;
@@ -446,9 +480,11 @@ export default function DoctorWorkspace({ user, onLogout }) {
         method: "POST",
       });
       setActiveVisit(res.visit);
-      if (res.patientSummarySuggestion) {
-        setSoapFields((prev) => ({ ...prev, patientSummary: res.patientSummarySuggestion }));
-      }
+      setSoapFields((prev) => ({
+        ...prev,
+        ...(res.patientSummarySuggestion ? { patientSummary: res.patientSummarySuggestion } : {}),
+        ...(res.followUpSuggestion ? { followUpDate: res.followUpSuggestion } : {}),
+      }));
       setNotice("English SOAP draft refreshed via Sarvam AI.");
     } catch (err) {
       setErrorMsg(err.message);
@@ -641,7 +677,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
 
             <section className="card">
               <div className="card-title-row">
-                <h2 className="card-title">Recent Visits</h2>
+                <h2 className="card-title">Consultations</h2>
                 <button
                   type="button"
                   className="btn btn-outline btn-sm"
@@ -652,35 +688,87 @@ export default function DoctorWorkspace({ user, onLogout }) {
                 </button>
               </div>
 
-              <div className="visit-list">
-                {visits.length === 0 ? (
-                  <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
-                    No visits yet. Select a patient above and click Start Visit Session.
-                  </p>
-                ) : (
-                  visits.map((v) => (
-                    <button
-                      key={v._id}
-                      type="button"
-                      className={`visit-item ${v._id === selectedVisitId ? "active" : ""}`}
-                      onClick={() => {
-                        setSelectedVisitId(v._id);
-                        setErrorMsg("");
-                      }}
-                    >
-                      <div className="visit-item-top">
-                        <span className="visit-item-name">
-                          {v.patientId?.name || "Patient"}
-                        </span>
-                        <span className={statusPillClass(v.status)}>{v.status}</span>
-                      </div>
-                      <div className="visit-item-meta">
-                        {v.visitType} · Dual Consent: {v.consentStatus}
-                      </div>
-                    </button>
-                  ))
-                )}
+              <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    sidebarTab === "recent" ? "btn-primary" : "btn-outline"
+                  }`}
+                  onClick={() => setSidebarTab("recent")}
+                >
+                  Recent Visits
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    sidebarTab === "future" ? "btn-primary" : "btn-outline"
+                  }`}
+                  onClick={() => setSidebarTab("future")}
+                >
+                  <Calendar size={13} /> Future Dates (
+                  {visits.filter((v) => v.followUpDate).length})
+                </button>
               </div>
+
+              {sidebarTab === "recent" ? (
+                <div className="visit-list">
+                  {visits.length === 0 ? (
+                    <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
+                      No visits yet. Select a patient above and click Start Visit Session.
+                    </p>
+                  ) : (
+                    visits.map((v) => (
+                      <button
+                        key={v._id}
+                        type="button"
+                        className={`visit-item ${v._id === selectedVisitId ? "active" : ""}`}
+                        onClick={() => {
+                          setSelectedVisitId(v._id);
+                          setErrorMsg("");
+                        }}
+                      >
+                        <div className="visit-item-top">
+                          <span className="visit-item-name">
+                            {v.patientId?.name || "Patient"}
+                          </span>
+                          <span className={statusPillClass(v.status)}>{v.status}</span>
+                        </div>
+                        <div className="visit-item-meta">
+                          {v.visitType} · Dual Consent: {v.consentStatus}
+                          {v.followUpDate ? ` · Follow-up: ${v.followUpDate}` : ""}
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              ) : (
+                <div className="visit-list">
+                  {visits.filter((v) => v.followUpDate).length === 0 ? (
+                    <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
+                      No future consultation dates scheduled yet.
+                    </p>
+                  ) : (
+                    visits
+                      .filter((v) => v.followUpDate)
+                      .map((v) => (
+                        <button
+                          key={v._id}
+                          type="button"
+                          className={`visit-item ${v._id === selectedVisitId ? "active" : ""}`}
+                          onClick={() => setSelectedVisitId(v._id)}
+                        >
+                          <div className="visit-item-top">
+                            <span className="visit-item-name">
+                              {v.patientId?.name || "Patient"}
+                            </span>
+                            <span className="pill pill-purple">{v.followUpDate}</span>
+                          </div>
+                          <div className="visit-item-meta">{v.visitType}</div>
+                        </button>
+                      ))
+                  )}
+                </div>
+              )}
             </section>
           </aside>
 
@@ -848,14 +936,14 @@ export default function DoctorWorkspace({ user, onLogout }) {
                   <div className="subtitle-controls">
                     <select
                       className="select-control"
-                      style={{ width: "auto", minWidth: 270 }}
+                      style={{ width: "auto", minWidth: 250 }}
                       value={targetLanguage}
-                      onChange={(e) => setTargetLanguage(e.target.value)}
-                      aria-label="Bilingual subtitle language pair"
+                      onChange={(e) => handlePreferredLanguageChange(e.target.value)}
+                      aria-label="Doctor preferred language"
                     >
-                      {BILINGUAL_PAIRS.map((l) => (
+                      {PREFERRED_LANGUAGES.map((l) => (
                         <option key={l.code} value={l.code}>
-                          Bilingual Pair: {l.label}
+                          My Language: {l.label}
                         </option>
                       ))}
                     </select>
@@ -1089,6 +1177,22 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       value={soapFields.patientSummary}
                       onChange={(e) =>
                         setSoapFields((p) => ({ ...p, patientSummary: e.target.value }))
+                      }
+                    />
+                  </div>
+
+                  <div style={{ marginTop: 12 }}>
+                    <label className="field-label" htmlFor="followup-date-input">
+                      Future Consultation / Follow-Up Date (Optional)
+                    </label>
+                    <input
+                      id="followup-date-input"
+                      type="text"
+                      className="input-control"
+                      placeholder="e.g., 2026-12-21 or In 1 week"
+                      value={soapFields.followUpDate}
+                      onChange={(e) =>
+                        setSoapFields((p) => ({ ...p, followUpDate: e.target.value }))
                       }
                     />
                   </div>

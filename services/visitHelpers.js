@@ -34,6 +34,7 @@ function refreshSoapDraftInBackground(visitId, dialogues, visitType) {
               assessment: soap.assessment,
               plan: soap.plan,
             },
+            ...(soap.followUpDate ? { followUpDate: soap.followUpDate } : {}),
           },
         }
       )
@@ -205,36 +206,49 @@ async function appendTurnToVisit(visit, turn) {
 }
 
 /**
- * Resolves bilingual subtitles for every turn in the conversation:
- * - Any non-English turn (Tamil, Hindi, Malayalam, etc.) -> translates to English ("en-IN")
- * - Any English turn ("en-IN") -> translates to the paired regional Indian language
- *   (either explicitly selected in preferredLanguage, or the latest non-English language
- *    detected in the conversation when preferredLanguage is "auto").
+ * Resolves any-language <-> any-language bilingual subtitles for every turn:
+ * - Doctor turns translate into the Patient's active/preferred language (e.g. Hindi -> Tamil, English -> Tamil).
+ * - Patient turns translate into the Doctor's active/preferred language (e.g. Tamil -> Hindi, Tamil -> English).
+ * - Never translates a language into itself; falls back to English ("en-IN") if non-English and partner
+ *   language hasn't been detected yet.
  * Cached per subtitle in MongoDB so polling does not repeat Sarvam AI API calls.
  */
-async function translateVisitSubtitlesForTarget(visitDoc, preferredLanguage = "auto") {
+async function translateVisitSubtitlesForTarget(
+  visitDoc,
+  preferredLanguage = "auto",
+  viewerRole = null
+) {
   const subtitles = visitDoc?.subtitles || [];
   if (!Array.isArray(subtitles) || subtitles.length === 0) return [];
 
-  const detectedNonEnglish = [...(visitDoc?.detectedLanguages || [])]
-    .reverse()
-    .find((lang) => lang && lang !== "en-IN");
-
-  // Also check subtitles directly for latest non-English language in case detectedLanguages lags
-  let latestSpokenIndianLang = detectedNonEnglish || null;
-  if (!latestSpokenIndianLang) {
+  const inferLatestSpeakerLang = (role) => {
+    const saved = visitDoc?.lastSpeakerLanguages?.[role];
+    if (saved) return saved;
     for (let i = subtitles.length - 1; i >= 0; i -= 1) {
-      if (subtitles[i]?.detectedLanguage && subtitles[i].detectedLanguage !== "en-IN") {
-        latestSpokenIndianLang = subtitles[i].detectedLanguage;
-        break;
+      if (subtitles[i]?.speakerRole === role && subtitles[i]?.detectedLanguage) {
+        return subtitles[i].detectedLanguage;
       }
     }
-  }
+    return null;
+  };
 
-  const partnerIndianLang =
-    preferredLanguage && preferredLanguage !== "auto" && preferredLanguage !== "en-IN"
+  const docPref =
+    viewerRole === "doctor" && preferredLanguage && preferredLanguage !== "auto"
       ? preferredLanguage
-      : latestSpokenIndianLang;
+      : visitDoc?.doctorPreferredLanguage && visitDoc.doctorPreferredLanguage !== "auto"
+      ? visitDoc.doctorPreferredLanguage
+      : inferLatestSpeakerLang("doctor");
+
+  const patPref =
+    viewerRole === "patient" && preferredLanguage && preferredLanguage !== "auto"
+      ? preferredLanguage
+      : visitDoc?.patientPreferredLanguage && visitDoc.patientPreferredLanguage !== "auto"
+      ? visitDoc.patientPreferredLanguage
+      : inferLatestSpeakerLang("patient");
+
+  const anyOtherNonEnglish = [...(visitDoc?.detectedLanguages || [])]
+    .reverse()
+    .find((l) => l && l !== "en-IN");
 
   const results = [];
 
@@ -243,36 +257,55 @@ async function translateVisitSubtitlesForTarget(visitDoc, preferredLanguage = "a
     const plain = typeof sub.toObject === "function" ? sub.toObject() : { ...sub };
     const cachedMap =
       plain.translations && typeof plain.translations === "object" ? plain.translations : {};
+    const spokenLang = plain.detectedLanguage || "en-IN";
 
-    if (plain.detectedLanguage !== "en-IN") {
-      // Non-English spoken (e.g., Tamil, Hindi, Malayalam) -> always translate to English (en-IN)
-      plain.translatedText = plain.englishText || cachedMap["en-IN"] || plain.originalText;
-      plain.targetLanguage = "en-IN";
-    } else if (partnerIndianLang && partnerIndianLang !== "en-IN") {
-      // English spoken -> translate to paired Indian language (e.g., ta-IN / hi-IN / ml-IN)
-      if (cachedMap[partnerIndianLang]) {
-        plain.translatedText = cachedMap[partnerIndianLang];
-      } else {
-        const translated = await translateTextWithSarvam(
-          plain.originalText,
-          "en-IN",
-          partnerIndianLang
-        );
-        plain.translatedText = translated;
-        plain.translations = { ...cachedMap, [partnerIndianLang]: translated };
+    let targetLang = null;
 
-        if (visitDoc._id && plain.id) {
-          await Visit.updateOne(
-            { _id: visitDoc._id, consentStatus: "GRANTED", "subtitles.id": plain.id },
-            { $set: { [`subtitles.$.translations.${partnerIndianLang}`]: translated } }
-          ).catch(() => {});
-        }
+    if (plain.speakerRole === "doctor") {
+      if (patPref && patPref !== spokenLang) {
+        targetLang = patPref;
+      } else if (preferredLanguage && preferredLanguage !== "auto" && preferredLanguage !== spokenLang) {
+        targetLang = preferredLanguage;
+      } else if (anyOtherNonEnglish && anyOtherNonEnglish !== spokenLang) {
+        targetLang = anyOtherNonEnglish;
+      } else if (spokenLang !== "en-IN") {
+        targetLang = "en-IN";
       }
-      plain.targetLanguage = partnerIndianLang;
     } else {
-      // Only English spoken so far and user chose "auto" (awaiting Indian language turn)
+      if (docPref && docPref !== spokenLang) {
+        targetLang = docPref;
+      } else if (preferredLanguage && preferredLanguage !== "auto" && preferredLanguage !== spokenLang) {
+        targetLang = preferredLanguage;
+      } else if (spokenLang !== "en-IN") {
+        targetLang = "en-IN";
+      }
+    }
+
+    if (!targetLang || targetLang === spokenLang) {
       plain.translatedText = "";
       plain.targetLanguage = "";
+    } else if (targetLang === "en-IN" && (plain.englishText || cachedMap["en-IN"])) {
+      plain.translatedText = plain.englishText || cachedMap["en-IN"];
+      plain.targetLanguage = "en-IN";
+    } else if (cachedMap[targetLang]) {
+      plain.translatedText = cachedMap[targetLang];
+      plain.targetLanguage = targetLang;
+    } else {
+      const sourceText =
+        spokenLang !== "en-IN" && targetLang !== "en-IN" && plain.englishText
+          ? plain.originalText
+          : plain.originalText;
+      const translated = await translateTextWithSarvam(sourceText, spokenLang, targetLang);
+      plain.translatedText = translated;
+      plain.targetLanguage = targetLang;
+      plain.translations = { ...cachedMap, [targetLang]: translated };
+
+      if (visitDoc._id && plain.id) {
+        await Visit.updateOne(
+          { _id: visitDoc._id, consentStatus: "GRANTED", "subtitles.id": plain.id },
+          { $set: { [`subtitles.$.translations.${targetLang}`]: translated } }
+        ).catch(() => {});
+      }
     }
 
     results.push(plain);
@@ -463,6 +496,7 @@ function buildSoapArchiveText(visit) {
     `Status: ${visit.status}`,
     `Consent Status: ${visit.consentStatus}`,
     `Detected Languages (Sarvam AI): ${(visit.detectedLanguages || []).join(", ") || "None"}`,
+    ...(visit.followUpDate ? [`Next Consultation / Follow-Up Date: ${visit.followUpDate}`] : []),
     `Approved At: ${visit.approvedSoap?.approvedAt ? new Date(visit.approvedSoap.approvedAt).toISOString() : "Draft / Pending"}`,
     "",
     "--- ENGLISH SOAP NOTE ---",

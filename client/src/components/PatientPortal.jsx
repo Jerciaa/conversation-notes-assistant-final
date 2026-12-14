@@ -1,8 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bell,
+  BellOff,
+  Calendar,
   CheckCircle2,
   Download,
   FileText,
+  History,
   Languages,
   LogOut,
   Mic,
@@ -19,19 +23,21 @@ import {
 import { apiRequest, downloadPatientSoapArchive } from "../api";
 import { useWebRTCCall } from "../hooks/useWebRTCCall";
 import { useAutoSpeechCapture } from "../hooks/useAutoSpeechCapture";
+import { useCallRinger } from "../hooks/useCallRinger";
 
-const BILINGUAL_PAIRS = [
-  { code: "auto", label: "Auto Bilingual (English ⇄ Detected Language)" },
-  { code: "ta-IN", label: "English ⇄ Tamil (ta-IN)" },
-  { code: "hi-IN", label: "English ⇄ Hindi (hi-IN)" },
-  { code: "ml-IN", label: "English ⇄ Malayalam (ml-IN)" },
-  { code: "te-IN", label: "English ⇄ Telugu (te-IN)" },
-  { code: "kn-IN", label: "English ⇄ Kannada (kn-IN)" },
-  { code: "bn-IN", label: "English ⇄ Bengali (bn-IN)" },
-  { code: "mr-IN", label: "English ⇄ Marathi (mr-IN)" },
-  { code: "gu-IN", label: "English ⇄ Gujarati (gu-IN)" },
-  { code: "pa-IN", label: "English ⇄ Punjabi (pa-IN)" },
-  { code: "od-IN", label: "English ⇄ Odia (od-IN)" },
+const PREFERRED_LANGUAGES = [
+  { code: "auto", label: "Auto (Detect from Speech)" },
+  { code: "en-IN", label: "English (en-IN)" },
+  { code: "ta-IN", label: "Tamil (ta-IN)" },
+  { code: "hi-IN", label: "Hindi (hi-IN)" },
+  { code: "ml-IN", label: "Malayalam (ml-IN)" },
+  { code: "te-IN", label: "Telugu (te-IN)" },
+  { code: "kn-IN", label: "Kannada (kn-IN)" },
+  { code: "bn-IN", label: "Bengali (bn-IN)" },
+  { code: "mr-IN", label: "Marathi (mr-IN)" },
+  { code: "gu-IN", label: "Gujarati (gu-IN)" },
+  { code: "pa-IN", label: "Punjabi (pa-IN)" },
+  { code: "od-IN", label: "Odia (od-IN)" },
 ];
 
 export default function PatientPortal({ user, onLogout }) {
@@ -41,6 +47,7 @@ export default function PatientPortal({ user, onLogout }) {
   const [targetLanguage, setTargetLanguage] = useState("auto");
   const [displayMode, setDisplayMode] = useState("both");
   const [autoCaptionsEnabled, setAutoCaptionsEnabled] = useState(true);
+  const [bottomTab, setBottomTab] = useState("past");
 
   const [notice, setNotice] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
@@ -123,6 +130,12 @@ export default function PatientPortal({ user, onLogout }) {
   });
 
   const callStatus = activeVisit?.callState?.status || "DISCONNECTED";
+  const incomingRingingVisit = useMemo(
+    () => visits.find((v) => v.callState?.status === "RINGING") || null,
+    [visits]
+  );
+  const isRinging = Boolean(incomingRingingVisit || callStatus === "RINGING");
+  const { ringerMuted, setRingerMuted } = useCallRinger(isRinging);
 
   const { isListening: isAutoListening, isUploading: isAutoUploading, speechLevel } =
     useAutoSpeechCapture({
@@ -186,6 +199,23 @@ export default function PatientPortal({ user, onLogout }) {
       loadSelectedVisit(selectedVisitId);
     }
   }, [selectedVisitId, targetLanguage, loadSelectedVisit]);
+
+  const handlePreferredLanguageChange = async (nextLang) => {
+    setTargetLanguage(nextLang);
+    if (!activeVisit?._id) return;
+    try {
+      const res = await apiRequest(
+        `/api/patient-portal/visits/${activeVisit._id}/preferred-language`,
+        {
+          method: "POST",
+          body: JSON.stringify({ language: nextLang }),
+        }
+      );
+      if (res?.visit) setActiveVisit(res.visit);
+    } catch {
+      // non-fatal
+    }
+  };
 
   const handlePatientConsent = async (granted) => {
     if (!activeVisit) return;
@@ -326,6 +356,13 @@ export default function PatientPortal({ user, onLogout }) {
     }
   };
 
+  const futureConsultations = useMemo(
+    () => visits.filter((v) => Boolean(v.followUpDate && v.followUpDate.trim())),
+    [visits]
+  );
+
+  const ringingTarget = incomingRingingVisit || (callStatus === "RINGING" ? activeVisit : null);
+
   return (
     <div>
       {/* Keep audio element mounted & non-hidden so browsers allow WebRTC remote playback */}
@@ -354,16 +391,461 @@ export default function PatientPortal({ user, onLogout }) {
         </button>
       </header>
 
-      <main className="workspace-shell">
-        <aside className="sidebar-stack">
+      {/* Single-column top-to-bottom layout: Call answering at TOP, Past & Future Consultations at BOTTOM */}
+      <main className="patient-shell">
+        {notice && <div className="banner banner-purple">{notice}</div>}
+        {errorMsg && <div className="banner banner-error">{errorMsg}</div>}
+
+        {/* 1. TOP OF PAGE: Incoming Ringing Call Alert & Ringer */}
+        {ringingTarget && (
+          <section
+            className="card"
+            style={{
+              border: "2px solid var(--purple-500)",
+              background: "linear-gradient(135deg, #f5f0ff 0%, #ffffff 100%)",
+              boxShadow: "0 6px 24px rgba(109, 40, 217, 0.16)",
+            }}
+          >
+            <div className="card-title-row" style={{ marginBottom: 10 }}>
+              <h2 className="card-title" style={{ fontSize: 18 }}>
+                <PhoneIncoming size={20} color="#6d28d9" />
+                Incoming Voice Call from {ringingTarget.doctorId?.name || "Dr. Anjali Rao"}
+              </h2>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <span className="pill pill-purple">RINGING</span>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={() => setRingerMuted((m) => !m)}
+                >
+                  {ringerMuted ? <BellOff size={14} /> : <Bell size={14} />}
+                  {ringerMuted ? "Ringer Muted" : "Mute Ringer"}
+                </button>
+              </div>
+            </div>
+            <p style={{ margin: "0 0 12px", fontSize: 13.5, color: "var(--text-secondary)" }}>
+              {ringingTarget.visitType} · Answer to connect live two-way voice audio.
+            </p>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-success"
+                onClick={() => answerCall(ringingTarget)}
+              >
+                <PhoneCall size={16} /> Answer Call
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() =>
+                  declineCall(ringingTarget._id, ringingTarget.callState?.callId)
+                }
+              >
+                <PhoneOff size={16} /> Decline
+              </button>
+            </div>
+          </section>
+        )}
+
+        {audioPlaybackBlocked && (
+          <div
+            className="banner banner-error"
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}
+          >
+            <span>Browser blocked remote doctor audio autoplay. Click to hear voice:</span>
+            <button type="button" className="btn btn-primary btn-sm" onClick={retryPlayRemoteAudio}>
+              <Volume2 size={14} /> Enable Doctor Audio
+            </button>
+          </div>
+        )}
+
+        {!activeVisit ? (
           <section className="card">
-            <h2 className="card-title" style={{ marginBottom: 12 }}>
-              My Consultations
+            <h2 className="card-title" style={{ marginBottom: 6 }}>
+              <PhoneCall size={17} color="#6d28d9" /> Ready for Consultation Call
             </h2>
+            <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: 13.5 }}>
+              Stay on this page—when your doctor starts a visit session and clicks Call, the
+              incoming call banner and ringer will appear right here at the top.
+            </p>
+          </section>
+        ) : (
+          <>
+            {/* 2. TOP CALL CONTROLS & DUAL CONSENT */}
+            <section className="card">
+              <div className="card-title-row" style={{ marginBottom: 6 }}>
+                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
+                  {activeVisit.visitType} · {activeVisit.doctorId?.name || "Dr. Anjali Rao"}
+                </h2>
+                <span
+                  className={`pill ${
+                    activeVisit.status === "APPROVED"
+                      ? "pill-green"
+                      : activeVisit.status === "PURGED"
+                      ? "pill-red"
+                      : "pill-purple"
+                  }`}
+                >
+                  {activeVisit.status}
+                </span>
+              </div>
+
+              <div className="pill-row">
+                <span
+                  className={`pill ${
+                    callStatus === "CONNECTED" ? "pill-green" : "pill-purple"
+                  }`}
+                >
+                  Call: {callStatus}
+                  {peerState === "CONNECTED" && remoteStreamReady ? " · TWO-WAY VOICE LIVE" : ""}
+                </span>
+                <span
+                  className={`pill ${
+                    activeVisit.doctorConsent ? "pill-green" : "pill-amber"
+                  }`}
+                >
+                  Doctor Consent: {activeVisit.doctorConsent ? "GRANTED" : "PENDING"}
+                </span>
+                <span
+                  className={`pill ${
+                    activeVisit.patientConsent ? "pill-green" : "pill-amber"
+                  }`}
+                >
+                  My Consent: {activeVisit.patientConsent ? "GRANTED" : "NOT GRANTED"}
+                </span>
+                <span
+                  className={`pill ${
+                    activeVisit.consentStatus === "GRANTED" ? "pill-green" : "pill-purple"
+                  }`}
+                >
+                  Dual Consent: {activeVisit.consentStatus}
+                </span>
+                {activeVisit.followUpDate && (
+                  <span className="pill pill-purple">
+                    <Calendar size={12} /> Follow-Up: {activeVisit.followUpDate}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                {callStatus === "CONNECTED" && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-outline-purple"
+                      onClick={toggleMute}
+                    >
+                      {isMuted ? <MicOff size={15} /> : <Mic size={15} />}
+                      {isMuted ? "Unmute Mic" : "Mute Mic"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={() =>
+                        hangUp(activeVisit._id, activeVisit.callState?.callId)
+                      }
+                    >
+                      <PhoneOff size={15} /> End Call
+                    </button>
+                  </>
+                )}
+
+                {!activeVisit.patientConsent ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => handlePatientConsent(true)}
+                    disabled={loadingAction}
+                  >
+                    <ShieldCheck size={15} />{" "}
+                    {activeVisit.consentStatus === "REVOKED"
+                      ? "Re-Consent (Grant)"
+                      : "Grant Consent"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => handlePatientConsent(false)}
+                    disabled={loadingAction}
+                  >
+                    <ShieldAlert size={15} /> Revoke Consent &amp; Purge Notes
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {/* 3. CONTINUOUS MULTILINGUAL SUBTITLES (ANY LANGUAGE <-> ANY LANGUAGE) */}
+            <section className="card">
+              <div className="card-title-row">
+                <h3 className="card-title">
+                  <Languages size={17} color="#6d28d9" />
+                  <span className="live-badge">Live</span>
+                  Continuous Bilingual Q&amp;A Subtitles (Doctor &amp; Patient)
+                </h3>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  {isAutoListening && (
+                    <span className="pill pill-green">
+                      Auto Sarvam Captions ON · Mic {speechLevel}%
+                      {isAutoUploading ? " · Processing..." : ""}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => setAutoCaptionsEnabled((v) => !v)}
+                  >
+                    Auto Subtitles: {autoCaptionsEnabled ? "ON" : "OFF"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="subtitle-controls">
+                <select
+                  className="select-control"
+                  style={{ width: "auto", minWidth: 250 }}
+                  value={targetLanguage}
+                  onChange={(e) => handlePreferredLanguageChange(e.target.value)}
+                  aria-label="Patient preferred language"
+                >
+                  {PREFERRED_LANGUAGES.map((l) => (
+                    <option key={l.code} value={l.code}>
+                      My Language: {l.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  className="select-control"
+                  style={{ width: "auto", minWidth: 200 }}
+                  value={displayMode}
+                  onChange={(e) => setDisplayMode(e.target.value)}
+                  aria-label="Subtitle display mode"
+                >
+                  <option value="both">Bilingual (Both in Same Subtitle)</option>
+                  <option value="translated">Translated Only</option>
+                  <option value="original">Original Only</option>
+                </select>
+
+                <button
+                  type="button"
+                  className={`btn ${isCapturingMic ? "btn-danger" : "btn-soft-purple"}`}
+                  onClick={toggleLiveMicCapture}
+                  disabled={activeVisit.consentStatus !== "GRANTED"}
+                >
+                  <Mic size={15} />
+                  {isCapturingMic ? "Stop & Send Turn" : "Record Single Turn"}
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-outline-purple"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={activeVisit.consentStatus !== "GRANTED" || loadingAction}
+                >
+                  <Upload size={15} /> Upload Audio
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="audio/*"
+                  style={{ display: "none" }}
+                  onChange={handleFileUpload}
+                />
+              </div>
+
+              {activeVisit.consentStatus !== "GRANTED" ? (
+                <div className="subtitle-box" style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+                  Zero-storage mode active: grant consent above (along with your doctor) to enable
+                  Sarvam AI subtitles. Revoking consent immediately erases unapproved notes while
+                  keeping your voice call connected.
+                </div>
+              ) : (
+                <>
+                  <div className="subtitle-box">
+                    {(activeVisit.subtitles || []).length === 0 ? (
+                      <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+                        Dual consent granted. Speak in Tamil, Hindi, Malayalam, English, or any
+                        supported Indian language—Sarvam AI detects both speakers&apos; languages
+                        and translates continuously (e.g., Hindi ⇄ Tamil or English ⇄ Tamil).
+                      </div>
+                    ) : (
+                      (activeVisit.subtitles || []).map((sub) => (
+                        <div
+                          key={sub.id}
+                          className={`subtitle-turn ${
+                            sub.speakerRole === "doctor" ? "doctor-turn" : "patient-turn"
+                          }`}
+                        >
+                          <div className="subtitle-turn-head">
+                            <span style={{ fontWeight: 700, color: "var(--purple-700)" }}>
+                              {sub.speakerLabel}
+                            </span>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              <span className="pill pill-purple">
+                                Spoken: {sub.detectedLanguage}
+                              </span>
+                              {sub.targetLanguage && (
+                                <span className="pill pill-green">
+                                  Translated: {sub.targetLanguage}
+                                </span>
+                              )}
+                              {sub.switchedFromLanguage && (
+                                <span className="pill pill-amber">
+                                  Switched: {sub.switchedFromLanguage} → {sub.detectedLanguage}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          {(displayMode === "both" || displayMode === "original") && (
+                            <div style={{ fontSize: 13.5, color: "var(--text-primary)" }}>
+                              <strong>[{sub.detectedLanguage}]</strong> {sub.originalText}
+                            </div>
+                          )}
+                          {(displayMode === "both" || displayMode === "translated") &&
+                            sub.translatedText &&
+                            sub.targetLanguage && (
+                              <div
+                                style={{
+                                  fontSize: 13.5,
+                                  color: "var(--purple-700)",
+                                  fontWeight: 500,
+                                  marginTop: displayMode === "both" ? 4 : 0,
+                                }}
+                              >
+                                <strong>[{sub.targetLanguage}]</strong> {sub.translatedText}
+                              </div>
+                            )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <form
+                    onSubmit={handleSendTextTurn}
+                    style={{ display: "flex", gap: 8, marginTop: 10 }}
+                  >
+                    <input
+                      type="text"
+                      className="input-control"
+                      placeholder="Optional: type a Patient message in any language (labeled Patient:)..."
+                      value={turnText}
+                      onChange={(e) => setTurnText(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={loadingAction || !turnText.trim()}
+                    >
+                      <Send size={14} /> Send as Patient
+                    </button>
+                  </form>
+                </>
+              )}
+            </section>
+
+            {/* 4. ROLE-LABELED DIALOGUE SUMMARY (ENGLISH ONLY) */}
+            <section className="card">
+              <div className="card-title-row">
+                <h3 className="card-title">
+                  <FileText size={17} color="#6d28d9" />
+                  Role-Labeled Dialogue Summary (English Only · Read-Only)
+                </h3>
+                <span className="pill pill-purple">Non-Editable</span>
+              </div>
+              <div className="dialogue-box">
+                {activeVisit.consentStatus === "GRANTED" && activeVisit.dialogueSummary
+                  ? activeVisit.dialogueSummary
+                  : "Doctor: ...\nPatient: ..."}
+              </div>
+            </section>
+
+            {/* 5. APPROVED ENGLISH SUMMARY & SOAP NOTE */}
+            <section className="card">
+              <div className="card-title-row">
+                <h3 className="card-title">
+                  <CheckCircle2 size={17} color="#6d28d9" />
+                  Approved English Summary &amp; SOAP Note (Strictly English)
+                </h3>
+                <button
+                  type="button"
+                  className="btn btn-outline-purple btn-sm"
+                  onClick={handleDownloadApprovedSoap}
+                  disabled={activeVisit.status !== "APPROVED"}
+                >
+                  <Download size={13} /> Download Approved SOAP
+                </button>
+              </div>
+
+              {activeVisit.status !== "APPROVED" ? (
+                <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-secondary)" }}>
+                  Your English SOAP note and plain-language summary will appear here once approved
+                  by your doctor.
+                </p>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="banner banner-green">
+                    <strong>Patient Instructions (English):</strong>{" "}
+                    {activeVisit.approvedSoap?.patientSummary || activeVisit.approvedSoap?.plan}
+                  </div>
+                  <div className="soap-grid">
+                    <div className="subtitle-turn">
+                      <strong>Subjective</strong>
+                      <p style={{ margin: "6px 0 0", fontSize: 13 }}>
+                        {activeVisit.approvedSoap?.subjective}
+                      </p>
+                    </div>
+                    <div className="subtitle-turn">
+                      <strong>Objective</strong>
+                      <p style={{ margin: "6px 0 0", fontSize: 13 }}>
+                        {activeVisit.approvedSoap?.objective}
+                      </p>
+                    </div>
+                    <div className="subtitle-turn">
+                      <strong>Assessment</strong>
+                      <p style={{ margin: "6px 0 0", fontSize: 13 }}>
+                        {activeVisit.approvedSoap?.assessment}
+                      </p>
+                    </div>
+                    <div className="subtitle-turn">
+                      <strong>Plan</strong>
+                      <p style={{ margin: "6px 0 0", fontSize: 13 }}>
+                        {activeVisit.approvedSoap?.plan}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* 6. BOTTOM OF PAGE: Past Consultations & Future Consultation Dates (Tabbed Below Part) */}
+        <section className="card">
+          <div className="card-title-row" style={{ flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className={`tab-btn ${bottomTab === "past" ? "active" : ""}`}
+                onClick={() => setBottomTab("past")}
+              >
+                <History size={15} /> Past Consultations ({visits.length})
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${bottomTab === "future" ? "active" : ""}`}
+                onClick={() => setBottomTab("future")}
+              >
+                <Calendar size={15} /> Future Consultation Dates ({futureConsultations.length})
+              </button>
+            </div>
+          </div>
+
+          {bottomTab === "past" ? (
             <div className="visit-list">
               {visits.length === 0 ? (
                 <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
-                  Waiting for your doctor to start a consultation session and call you...
+                  No past consultations recorded yet.
                 </p>
               ) : (
                 visits.map((v) => (
@@ -375,7 +857,7 @@ export default function PatientPortal({ user, onLogout }) {
                   >
                     <div className="visit-item-top">
                       <span className="visit-item-name">
-                        {v.doctorId?.name || "Dr. Anjali Rao"}
+                        {v.doctorId?.name || "Dr. Anjali Rao"} · {v.visitType}
                       </span>
                       <span
                         className={`pill ${
@@ -390,398 +872,44 @@ export default function PatientPortal({ user, onLogout }) {
                       </span>
                     </div>
                     <div className="visit-item-meta">
-                      {v.visitType} · Call: {v.callState?.status || "DISCONNECTED"}
+                      {new Date(v.createdAt).toLocaleString()} · Call:{" "}
+                      {v.callState?.status || "DISCONNECTED"}
+                      {v.followUpDate ? ` · Follow-up: ${v.followUpDate}` : ""}
                     </div>
                   </button>
                 ))
               )}
             </div>
-          </section>
-        </aside>
-
-        <section className="main-stack">
-          {notice && <div className="banner banner-purple">{notice}</div>}
-          {errorMsg && <div className="banner banner-error">{errorMsg}</div>}
-
-          {audioPlaybackBlocked && (
-            <div className="banner banner-error" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <span>Browser blocked remote doctor audio autoplay. Click to hear voice:</span>
-              <button type="button" className="btn btn-primary btn-sm" onClick={retryPlayRemoteAudio}>
-                <Volume2 size={14} /> Enable Doctor Audio
-              </button>
-            </div>
-          )}
-
-          {!activeVisit ? (
-            <div className="card">
-              <p style={{ margin: 0, color: "var(--text-secondary)" }}>
-                Stay on this page—when your doctor starts a visit session and clicks Call, your
-                incoming call will ring here automatically.
-              </p>
-            </div>
           ) : (
-            <>
-              {callStatus === "RINGING" && (
-                <div
-                  className="card"
-                  style={{
-                    borderColor: "var(--purple-400)",
-                    background: "var(--bg-soft-purple)",
-                  }}
-                >
-                  <div className="card-title-row" style={{ marginBottom: 8 }}>
-                    <h2 className="card-title">
-                      <PhoneIncoming size={18} color="#6d28d9" />
-                      Incoming Voice Call from {activeVisit.doctorId?.name || "Doctor"}
-                    </h2>
-                    <span className="pill pill-purple">RINGING</span>
-                  </div>
-                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      className="btn btn-success"
-                      onClick={() => answerCall(activeVisit)}
-                    >
-                      <PhoneCall size={15} /> Answer Call
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() =>
-                        declineCall(activeVisit._id, activeVisit.callState?.callId)
-                      }
-                    >
-                      <PhoneOff size={15} /> Decline
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="card">
-                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
-                  {activeVisit.visitType} · {activeVisit.doctorId?.name || "Dr. Anjali Rao"}
-                </h2>
-
-                <div className="pill-row">
-                  <span
-                    className={`pill ${
-                      callStatus === "CONNECTED" ? "pill-green" : "pill-purple"
-                    }`}
-                  >
-                    Call: {callStatus}
-                    {peerState === "CONNECTED" && remoteStreamReady ? " · TWO-WAY VOICE LIVE" : ""}
-                  </span>
-                  <span
-                    className={`pill ${
-                      activeVisit.doctorConsent ? "pill-green" : "pill-amber"
-                    }`}
-                  >
-                    Doctor Consent: {activeVisit.doctorConsent ? "GRANTED" : "PENDING"}
-                  </span>
-                  <span
-                    className={`pill ${
-                      activeVisit.patientConsent ? "pill-green" : "pill-amber"
-                    }`}
-                  >
-                    My Consent: {activeVisit.patientConsent ? "GRANTED" : "NOT GRANTED"}
-                  </span>
-                  <span
-                    className={`pill ${
-                      activeVisit.consentStatus === "GRANTED" ? "pill-green" : "pill-purple"
-                    }`}
-                  >
-                    Dual Consent: {activeVisit.consentStatus}
-                  </span>
-                </div>
-
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                  {callStatus === "CONNECTED" && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-outline-purple"
-                        onClick={toggleMute}
-                      >
-                        {isMuted ? <MicOff size={15} /> : <Mic size={15} />}
-                        {isMuted ? "Unmute Mic" : "Mute Mic"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        onClick={() =>
-                          hangUp(activeVisit._id, activeVisit.callState?.callId)
-                        }
-                      >
-                        <PhoneOff size={15} /> End Call
-                      </button>
-                    </>
-                  )}
-
-                  {!activeVisit.patientConsent ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => handlePatientConsent(true)}
-                      disabled={loadingAction}
-                    >
-                      <ShieldCheck size={15} />{" "}
-                      {activeVisit.consentStatus === "REVOKED"
-                        ? "Re-Consent (Grant)"
-                        : "Grant Consent"}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => handlePatientConsent(false)}
-                      disabled={loadingAction}
-                    >
-                      <ShieldAlert size={15} /> Revoke Consent &amp; Purge Notes
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="card">
-                <div className="card-title-row">
-                  <h3 className="card-title">
-                    <Languages size={17} color="#6d28d9" />
-                    <span className="live-badge">Live</span>
-                    Continuous Bilingual Q&amp;A Subtitles (Doctor &amp; Patient)
-                  </h3>
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    {isAutoListening && (
-                      <span className="pill pill-green">
-                        Auto Sarvam Captions ON · Mic {speechLevel}%
-                        {isAutoUploading ? " · Processing..." : ""}
+            <div className="visit-list">
+              {futureConsultations.length === 0 ? (
+                <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
+                  No upcoming follow-up consultation dates scheduled yet. When your doctor sets a
+                  follow-up date in your SOAP plan, it will appear here.
+                </p>
+              ) : (
+                futureConsultations.map((v) => (
+                  <div key={v._id} className="subtitle-turn doctor-turn">
+                    <div className="subtitle-turn-head">
+                      <span style={{ fontWeight: 700, color: "var(--purple-700)" }}>
+                        <Calendar size={14} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                        Next Consultation: {v.followUpDate}
                       </span>
+                      <span className="pill pill-purple">{v.visitType}</span>
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                      <strong>Doctor:</strong> {v.doctorId?.name || "Dr. Anjali Rao"}
+                    </div>
+                    {(v.followUpNotes || v.approvedSoap?.plan || v.soapDraft?.plan) && (
+                      <div style={{ fontSize: 13, color: "var(--text-primary)", marginTop: 4 }}>
+                        <strong>Plan:</strong>{" "}
+                        {v.followUpNotes || v.approvedSoap?.plan || v.soapDraft?.plan}
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      className="btn btn-outline btn-sm"
-                      onClick={() => setAutoCaptionsEnabled((v) => !v)}
-                    >
-                      Auto Subtitles: {autoCaptionsEnabled ? "ON" : "OFF"}
-                    </button>
                   </div>
-                </div>
-
-                <div className="subtitle-controls">
-                  <select
-                    className="select-control"
-                    style={{ width: "auto", minWidth: 270 }}
-                    value={targetLanguage}
-                    onChange={(e) => setTargetLanguage(e.target.value)}
-                    aria-label="Bilingual subtitle language pair"
-                  >
-                    {BILINGUAL_PAIRS.map((l) => (
-                      <option key={l.code} value={l.code}>
-                        Bilingual Pair: {l.label}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    className="select-control"
-                    style={{ width: "auto", minWidth: 190 }}
-                    value={displayMode}
-                    onChange={(e) => setDisplayMode(e.target.value)}
-                    aria-label="Subtitle display mode"
-                  >
-                    <option value="both">Bilingual (Both in Same Subtitle)</option>
-                    <option value="translated">Translated Only</option>
-                    <option value="original">Original Only</option>
-                  </select>
-
-                  <button
-                    type="button"
-                    className={`btn ${isCapturingMic ? "btn-danger" : "btn-soft-purple"}`}
-                    onClick={toggleLiveMicCapture}
-                    disabled={activeVisit.consentStatus !== "GRANTED"}
-                  >
-                    <Mic size={15} />
-                    {isCapturingMic ? "Stop & Send Turn" : "Record Single Turn"}
-                  </button>
-
-                  <button
-                    type="button"
-                    className="btn btn-outline-purple"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={activeVisit.consentStatus !== "GRANTED" || loadingAction}
-                  >
-                    <Upload size={15} /> Upload Audio
-                  </button>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="audio/*"
-                    style={{ display: "none" }}
-                    onChange={handleFileUpload}
-                  />
-                </div>
-
-                {activeVisit.consentStatus !== "GRANTED" ? (
-                  <div className="subtitle-box" style={{ color: "var(--text-secondary)", fontSize: 13 }}>
-                    Zero-storage mode active: grant consent above (along with your doctor) to enable
-                    Sarvam AI subtitles. Revoking consent immediately erases unapproved notes while
-                    keeping your voice call connected.
-                  </div>
-                ) : (
-                  <>
-                    <div className="subtitle-box">
-                      {(activeVisit.subtitles || []).length === 0 ? (
-                        <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
-                          Dual consent granted. Speak in any Indian language or English—Sarvam AI
-                          detects languages automatically and shows live subtitles in your chosen
-                          language.
-                        </div>
-                      ) : (
-                        (activeVisit.subtitles || []).map((sub) => (
-                          <div
-                            key={sub.id}
-                            className={`subtitle-turn ${
-                              sub.speakerRole === "doctor" ? "doctor-turn" : "patient-turn"
-                            }`}
-                          >
-                            <div className="subtitle-turn-head">
-                              <span style={{ fontWeight: 700, color: "var(--purple-700)" }}>
-                                {sub.speakerLabel}
-                              </span>
-                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                <span className="pill pill-purple">
-                                  Spoken: {sub.detectedLanguage}
-                                </span>
-                                {sub.targetLanguage && (
-                                  <span className="pill pill-green">
-                                    Translated: {sub.targetLanguage}
-                                  </span>
-                                )}
-                                {sub.switchedFromLanguage && (
-                                  <span className="pill pill-amber">
-                                    Switched: {sub.switchedFromLanguage} → {sub.detectedLanguage}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                            {(displayMode === "both" || displayMode === "original") && (
-                              <div style={{ fontSize: 13.5, color: "var(--text-primary)" }}>
-                                <strong>[{sub.detectedLanguage}]</strong> {sub.originalText}
-                              </div>
-                            )}
-                            {(displayMode === "both" || displayMode === "translated") &&
-                              sub.translatedText &&
-                              sub.targetLanguage && (
-                                <div
-                                  style={{
-                                    fontSize: 13.5,
-                                    color: "var(--purple-700)",
-                                    fontWeight: 500,
-                                    marginTop: displayMode === "both" ? 4 : 0,
-                                  }}
-                                >
-                                  <strong>[{sub.targetLanguage}]</strong> {sub.translatedText}
-                                </div>
-                              )}
-                          </div>
-                        ))
-                      )}
-                    </div>
-
-                    <form
-                      onSubmit={handleSendTextTurn}
-                      style={{ display: "flex", gap: 8, marginTop: 10 }}
-                    >
-                      <input
-                        type="text"
-                        className="input-control"
-                        placeholder="Optional: type a Patient message in any language (labeled Patient:)..."
-                        value={turnText}
-                        onChange={(e) => setTurnText(e.target.value)}
-                      />
-                      <button
-                        type="submit"
-                        className="btn btn-primary"
-                        disabled={loadingAction || !turnText.trim()}
-                      >
-                        <Send size={14} /> Send as Patient
-                      </button>
-                    </form>
-                  </>
-                )}
-              </div>
-
-              <div className="card">
-                <div className="card-title-row">
-                  <h3 className="card-title">
-                    <FileText size={17} color="#6d28d9" />
-                    Role-Labeled Dialogue Summary (English Only · Read-Only)
-                  </h3>
-                  <span className="pill pill-purple">Non-Editable</span>
-                </div>
-                <div className="dialogue-box">
-                  {activeVisit.consentStatus === "GRANTED" && activeVisit.dialogueSummary
-                    ? activeVisit.dialogueSummary
-                    : "Doctor: ...\nPatient: ..."}
-                </div>
-              </div>
-
-              <div className="card">
-                <div className="card-title-row">
-                  <h3 className="card-title">
-                    <CheckCircle2 size={17} color="#6d28d9" />
-                    Approved English Summary &amp; SOAP Note
-                  </h3>
-                  <button
-                    type="button"
-                    className="btn btn-outline-purple btn-sm"
-                    onClick={handleDownloadApprovedSoap}
-                    disabled={activeVisit.status !== "APPROVED"}
-                  >
-                    <Download size={13} /> Download Approved SOAP
-                  </button>
-                </div>
-
-                {activeVisit.status !== "APPROVED" ? (
-                  <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-secondary)" }}>
-                    Your English SOAP note and plain-language summary will appear here once approved
-                    by your doctor.
-                  </p>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    <div className="banner banner-green">
-                      <strong>Patient Instructions:</strong>{" "}
-                      {activeVisit.approvedSoap?.patientSummary || activeVisit.approvedSoap?.plan}
-                    </div>
-                    <div className="soap-grid">
-                      <div className="subtitle-turn">
-                        <strong>Subjective</strong>
-                        <p style={{ margin: "6px 0 0", fontSize: 13 }}>
-                          {activeVisit.approvedSoap?.subjective}
-                        </p>
-                      </div>
-                      <div className="subtitle-turn">
-                        <strong>Objective</strong>
-                        <p style={{ margin: "6px 0 0", fontSize: 13 }}>
-                          {activeVisit.approvedSoap?.objective}
-                        </p>
-                      </div>
-                      <div className="subtitle-turn">
-                        <strong>Assessment</strong>
-                        <p style={{ margin: "6px 0 0", fontSize: 13 }}>
-                          {activeVisit.approvedSoap?.assessment}
-                        </p>
-                      </div>
-                      <div className="subtitle-turn">
-                        <strong>Plan</strong>
-                        <p style={{ margin: "6px 0 0", fontSize: 13 }}>
-                          {activeVisit.approvedSoap?.plan}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </>
+                ))
+              )}
+            </div>
           )}
         </section>
       </main>
