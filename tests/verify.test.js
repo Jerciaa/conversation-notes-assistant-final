@@ -26,11 +26,15 @@ function installSarvamFetchMock() {
     sarvamCalls.push({ url: urlStr, headers: init.headers });
 
     if (urlStr.endsWith("/speech-to-text")) {
+      const mode = typeof init.body?.get === "function" ? init.body.get("mode") : "transcribe";
       return new Response(
         JSON.stringify({
           request_id: "sarvam-stt-1",
-          transcript: "मुझे दो दिन से बुखार है",
-          language_code: "hi-IN",
+          transcript:
+            mode === "translate"
+              ? "I have had a fever for two days."
+              : "मुझे दो दिन से बुखार है",
+          language_code: mode === "translate" ? "en-IN" : "hi-IN",
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
@@ -293,7 +297,7 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.equal(turn1.status, 200);
   assert.equal(turn1.data.turn.detectedLanguage, "en-IN");
 
-  // Turn 2: Patient sends audio in Hindi -> Sarvam STT detects hi-IN autonomously
+  // Turn 2: Patient sends audio in Hindi -> Sarvam STT detects hi-IN autonomously (new Patient paragraph)
   const audioForm = new FormData();
   audioForm.append("audio", new Blob([Buffer.from("fake-wav-bytes")], { type: "audio/wav" }), "pat.wav");
   const turn2 = await api(
@@ -303,8 +307,9 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   );
   assert.equal(turn2.status, 200);
   assert.equal(turn2.data.turn.detectedLanguage, "hi-IN");
+  assert.equal(turn2.data.visit.subtitles.length, 2);
 
-  // Turn 3: Patient switches mid-conversation to Tamil -> autonomous switch detected
+  // Turn 3: Patient continues speaking and switches mid-turn to Tamil -> merges into SAME Patient paragraph!
   const turn3 = await api(
     `/api/patient-portal/visits/${visitId}/text-turn`,
     {
@@ -316,6 +321,10 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.equal(turn3.status, 200);
   assert.equal(turn3.data.turn.detectedLanguage, "ta-IN");
   assert.equal(turn3.data.turn.switchedFromLanguage, "hi-IN");
+  // Still 2 paragraphs total because Patient continued talking without Doctor interrupting
+  assert.equal(turn3.data.visit.subtitles.length, 2);
+  assert.match(turn3.data.visit.subtitles[1].originalText, /बुखार/);
+  assert.match(turn3.data.visit.subtitles[1].originalText, /உடம்பு வலியும்/);
   assert.match(turn3.data.visit.dialogueSummary, /Doctor:/);
   assert.match(turn3.data.visit.dialogueSummary, /Patient:/);
 
@@ -323,41 +332,50 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.ok(sarvamCalls.some((c) => c.url.includes("/speech-to-text")));
   assert.ok(sarvamCalls.every((c) => c.headers["api-subscription-key"] === "test_sarvam_key"));
 
-  // Verify bilingual Q&A translation:
+  // Verify bilingual Q&A translation + speaker switch interruption cuts the Patient paragraph and starts new Doctor/Patient paragraphs:
   // - English turn (subtitles[0]) MUST translate into Tamil (ta-IN) when ta-IN pair is requested (never English->English)
-  // - Tamil turn (subtitles[2]) MUST translate into English (en-IN) even when ta-IN pair is selected (never Tamil->Tamil)
-  const [taSubRes, concurrentDoc, concurrentPat] = await Promise.all([
-    api(`/api/patient-portal/visits/${visitId}?targetLanguage=ta-IN`, {}, patientToken),
-    api(
-      `/api/visits/${visitId}/text-turn`,
-      { method: "POST", body: JSON.stringify({ text: "Please stay hydrated.", speakerRole: "doctor" }) },
-      doctorToken
-    ),
-    api(
-      `/api/patient-portal/visits/${visitId}/text-turn`,
-      { method: "POST", body: JSON.stringify({ text: "രാവിലെ മുതൽ ക്ഷീണമുണ്ട്." }) },
-      patientToken
-    ),
-  ]);
+  // - Merged Patient turn (subtitles[1]) MUST translate into English (en-IN) (never Tamil->Tamil)
+  const taSubRes = await api(
+    `/api/patient-portal/visits/${visitId}?targetLanguage=ta-IN`,
+    {},
+    patientToken
+  );
   assert.equal(taSubRes.status, 200);
   assert.equal(taSubRes.data.visit.subtitles[0].detectedLanguage, "en-IN");
   assert.equal(taSubRes.data.visit.subtitles[0].targetLanguage, "ta-IN");
   assert.match(taSubRes.data.visit.subtitles[0].translatedText, /Tamil/);
-  assert.equal(taSubRes.data.visit.subtitles[2].detectedLanguage, "ta-IN");
-  assert.equal(taSubRes.data.visit.subtitles[2].targetLanguage, "en-IN");
-  assert.equal(
-    taSubRes.data.visit.subtitles[2].translatedText,
-    "I also have mild body ache since yesterday."
+  assert.equal(taSubRes.data.visit.subtitles[1].detectedLanguage, "ta-IN");
+  assert.equal(taSubRes.data.visit.subtitles[1].targetLanguage, "en-IN");
+  assert.match(
+    taSubRes.data.visit.subtitles[1].translatedText,
+    /I have had a fever for two days/
+  );
+  assert.match(
+    taSubRes.data.visit.subtitles[1].translatedText,
+    /I also have mild body ache since yesterday/
   );
 
-  assert.equal(concurrentDoc.status, 200);
-  assert.equal(concurrentPat.status, 200);
-  assert.equal(concurrentPat.data.turn.detectedLanguage, "ml-IN");
-  assert.equal(concurrentPat.data.turn.targetLanguage, "en-IN");
+  // Doctor interrupts/speaks -> starts paragraph 3 (Doctor), then Patient replies -> starts paragraph 4 (Patient)
+  const docTurn2 = await api(
+    `/api/visits/${visitId}/text-turn`,
+    { method: "POST", body: JSON.stringify({ text: "Please stay hydrated.", speakerRole: "doctor" }) },
+    doctorToken
+  );
+  assert.equal(docTurn2.status, 200);
+  assert.equal(docTurn2.data.visit.subtitles.length, 3);
+
+  const patTurn3 = await api(
+    `/api/patient-portal/visits/${visitId}/text-turn`,
+    { method: "POST", body: JSON.stringify({ text: "രാവിലെ മുതൽ ക്ഷീണമുണ്ട്." }) },
+    patientToken
+  );
+  assert.equal(patTurn3.status, 200);
+  assert.equal(patTurn3.data.turn.detectedLanguage, "ml-IN");
+  assert.equal(patTurn3.data.turn.targetLanguage, "en-IN");
 
   // Auto-bilingual mode pairs English with the latest detected Indian language (ml-IN)
   const autoSubRes = await api(`/api/visits/${visitId}?targetLanguage=auto`, {}, doctorToken);
-  assert.equal(autoSubRes.data.visit.subtitles.length, 5);
+  assert.equal(autoSubRes.data.visit.subtitles.length, 4);
   assert.equal(autoSubRes.data.visit.subtitles[0].targetLanguage, "ml-IN");
   assert.match(autoSubRes.data.visit.subtitles[0].translatedText, /Malayalam/);
 

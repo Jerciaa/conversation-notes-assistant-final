@@ -21,9 +21,49 @@ function formatTranscript(dialogues = []) {
     .join("\n");
 }
 
+function refreshSoapDraftInBackground(visitId, dialogues, visitType) {
+  generateEnglishSoapNote(dialogues, visitType)
+    .then((soap) =>
+      Visit.findOneAndUpdate(
+        { _id: visitId, consentStatus: "GRANTED" },
+        {
+          $set: {
+            soapDraft: {
+              subjective: soap.subjective,
+              objective: soap.objective,
+              assessment: soap.assessment,
+              plan: soap.plan,
+            },
+          },
+        }
+      )
+    )
+    .catch((err) => {
+      console.warn("Background SOAP draft refresh warning:", err.message);
+    });
+}
+
+function buildMergedTranslations(prevSub, turn, mergedEnglish) {
+  const prevMap = prevSub.translations && typeof prevSub.translations === "object" ? prevSub.translations : {};
+  const nextMap = turn.translations && typeof turn.translations === "object" ? turn.translations : {};
+  const merged = { "en-IN": mergedEnglish };
+
+  for (const [lang, nextVal] of Object.entries(nextMap)) {
+    if (lang === "en-IN" || !nextVal) continue;
+    if (prevMap[lang]) {
+      merged[lang] = `${prevMap[lang]} ${nextVal}`.trim();
+    } else if (!prevSub.originalText) {
+      merged[lang] = nextVal;
+    }
+  }
+  return merged;
+}
+
 /**
- * Atomically appends a Sarvam AI processed turn to Visit only if consentStatus === "GRANTED",
- * avoiding Mongoose VersionError and preserving concurrent Doctor/Patient turns.
+ * Atomically appends or merges a Sarvam AI turn into Visit only if consentStatus === "GRANTED".
+ * Consecutive turns from the same speaker merge into a single continuous paragraph until
+ * the other speaker talks/interrupts (starting a new paragraph).
+ * SOAP note generation runs asynchronously in the background to keep subtitle latency low.
  */
 async function appendTurnToVisit(visit, turn) {
   if (!visit || visit.consentStatus !== "GRANTED" || !turn) {
@@ -40,33 +80,110 @@ async function appendTurnToVisit(visit, turn) {
     timestamp: turn.timestamp || new Date(),
   };
 
-  const pushedVisit = await Visit.findOneAndUpdate(
-    { _id: visit._id, consentStatus: "GRANTED" },
-    {
-      $push: {
-        subtitles: turn,
-        dialogues: dialogueItem,
-      },
-      $addToSet: {
-        detectedLanguages: turn.detectedLanguage,
-      },
-      $set: {
-        [`lastSpeakerLanguages.${turn.speakerRole}`]: turn.detectedLanguage,
-        zeroStoragePurgedAt: null,
-        ...(visit.status === "PURGED" ? { status: "IN_PROGRESS" } : {}),
-      },
-    },
-    { new: true }
-  );
+  let savedVisit = null;
+  const currentSubs = Array.isArray(visit.subtitles) ? visit.subtitles : [];
+  const lastIdx = currentSubs.length - 1;
+  const lastSub = lastIdx >= 0 ? currentSubs[lastIdx] : null;
+  const currentDialogues = Array.isArray(visit.dialogues) ? visit.dialogues : [];
+  const lastDialogue = currentDialogues[lastIdx] || null;
 
-  if (!pushedVisit) {
+  if (lastSub && lastDialogue && lastSub.speakerRole === turn.speakerRole) {
+    const mergedOriginal = `${lastSub.originalText || ""} ${turn.originalText || ""}`.trim();
+    const mergedEnglish = `${lastSub.englishText || lastSub.originalText || ""} ${
+      turn.englishText || turn.originalText || ""
+    }`.trim();
+
+    const prevLang = lastSub.detectedLanguage || "en-IN";
+    const switchedFrom =
+      prevLang !== turn.detectedLanguage ? prevLang : lastSub.switchedFromLanguage || null;
+
+    let mergedTargetLang = turn.targetLanguage || lastSub.targetLanguage || "en-IN";
+    let mergedTranslated = "";
+    if (turn.detectedLanguage !== "en-IN" || prevLang !== "en-IN") {
+      mergedTargetLang = "en-IN";
+      mergedTranslated = mergedEnglish;
+    } else if (
+      lastSub.translatedText &&
+      turn.translatedText &&
+      lastSub.targetLanguage === turn.targetLanguage
+    ) {
+      mergedTranslated = `${lastSub.translatedText} ${turn.translatedText}`.trim();
+    } else {
+      mergedTranslated = turn.translatedText || lastSub.translatedText || "";
+    }
+
+    const mergedSub = {
+      ...(typeof lastSub.toObject === "function" ? lastSub.toObject() : lastSub),
+      originalText: mergedOriginal,
+      englishText: mergedEnglish,
+      translatedText: mergedTranslated,
+      translations: buildMergedTranslations(lastSub, turn, mergedEnglish),
+      detectedLanguage: turn.detectedLanguage,
+      targetLanguage: mergedTargetLang,
+      switchedFromLanguage: switchedFrom,
+      timestamp: turn.timestamp || new Date(),
+    };
+
+    const mergedDialogue = {
+      ...(typeof lastDialogue.toObject === "function" ? lastDialogue.toObject() : lastDialogue),
+      originalText: mergedOriginal,
+      englishText: mergedEnglish,
+      detectedLanguage: turn.detectedLanguage,
+      switchedFromLanguage: switchedFrom,
+      timestamp: turn.timestamp || new Date(),
+    };
+
+    savedVisit = await Visit.findOneAndUpdate(
+      {
+        _id: visit._id,
+        consentStatus: "GRANTED",
+        [`subtitles.${lastIdx}.id`]: lastSub.id,
+        [`subtitles.${lastIdx + 1}`]: { $exists: false },
+      },
+      {
+        $set: {
+          [`subtitles.${lastIdx}`]: mergedSub,
+          [`dialogues.${lastIdx}`]: mergedDialogue,
+          [`lastSpeakerLanguages.${turn.speakerRole}`]: turn.detectedLanguage,
+          zeroStoragePurgedAt: null,
+          ...(visit.status === "PURGED" ? { status: "IN_PROGRESS" } : {}),
+        },
+        $addToSet: {
+          detectedLanguages: turn.detectedLanguage,
+        },
+      },
+      { new: true }
+    );
+  }
+
+  if (!savedVisit) {
+    savedVisit = await Visit.findOneAndUpdate(
+      { _id: visit._id, consentStatus: "GRANTED" },
+      {
+        $push: {
+          subtitles: turn,
+          dialogues: dialogueItem,
+        },
+        $addToSet: {
+          detectedLanguages: turn.detectedLanguage,
+        },
+        $set: {
+          [`lastSpeakerLanguages.${turn.speakerRole}`]: turn.detectedLanguage,
+          zeroStoragePurgedAt: null,
+          ...(visit.status === "PURGED" ? { status: "IN_PROGRESS" } : {}),
+        },
+      },
+      { new: true }
+    );
+  }
+
+  if (!savedVisit) {
     // Consent was revoked while Sarvam AI was processing -> discard silently (zero storage)
     return null;
   }
 
-  const dialogueSummary = formatRoleDialogueSummary(pushedVisit.dialogues);
-  const transcript = formatTranscript(pushedVisit.dialogues);
-  const soap = await generateEnglishSoapNote(pushedVisit.dialogues, pushedVisit.visitType);
+  const dialogueSummary = formatRoleDialogueSummary(savedVisit.dialogues);
+  const transcript = formatTranscript(savedVisit.dialogues);
 
   const updatedVisit = await Visit.findOneAndUpdate(
     { _id: visit._id, consentStatus: "GRANTED" },
@@ -74,18 +191,15 @@ async function appendTurnToVisit(visit, turn) {
       $set: {
         dialogueSummary,
         transcript,
-        soapDraft: {
-          subjective: soap.subjective,
-          objective: soap.objective,
-          assessment: soap.assessment,
-          plan: soap.plan,
-        },
       },
     },
     { new: true }
   )
     .populate("doctorId", "name email specialty role")
     .populate("patientId", "name patientCode availabilityStatus age gender");
+
+  // Run LLM SOAP update asynchronously so live subtitles return immediately without lag
+  refreshSoapDraftInBackground(visit._id, savedVisit.dialogues, savedVisit.visitType);
 
   return updatedVisit;
 }

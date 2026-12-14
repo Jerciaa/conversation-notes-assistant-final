@@ -222,28 +222,12 @@ async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", file
     };
   }
 
-  // 2. Obtain English translation via Sarvam AI (for English SOAP & bilingual English subtitle)
+  // 2. Obtain English translation via fast JSON /translate (avoids second audio upload latency)
   let englishText = originalText;
   const hasIndicScript = scriptLang !== "en-IN";
   if (detectedLanguage !== "en-IN" || hasIndicScript) {
-    const translateResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
-      method: "POST",
-      headers: {
-        "api-subscription-key": apiKey,
-      },
-      body: makeForm(activeSttModel, "translate"),
-    }).catch(() => null);
-
-    if (translateResp && translateResp.ok) {
-      const tData = await translateResp.json().catch(() => ({}));
-      if (tData?.transcript?.trim()) {
-        englishText = tData.transcript.trim();
-      } else {
-        englishText = await translateTextWithSarvam(originalText, detectedLanguage, "en-IN");
-      }
-    } else {
-      englishText = await translateTextWithSarvam(originalText, detectedLanguage, "en-IN");
-    }
+    const sourceLangForTranslate = detectedLanguage !== "en-IN" ? detectedLanguage : scriptLang;
+    englishText = await translateTextWithSarvam(originalText, sourceLangForTranslate, "en-IN");
   }
 
   return {

@@ -45,6 +45,8 @@ export function useAutoSpeechCapture({
     let rafId = null;
     let activeRecorder = null;
     let cycleTimer = null;
+    let uploadChain = Promise.resolve();
+    let pendingUploads = 0;
 
     const endpoint =
       role === "doctor"
@@ -119,12 +121,12 @@ export function useAutoSpeechCapture({
                 }
                 setSpeechLevel(Math.min(100, Math.round(rms * 400)));
 
-                // Natural Q&A turn segmentation: stop ~900ms after speaker finishes a phrase
+                // Fast Q&A turn segmentation: stop ~500ms after speaker pauses
                 if (
                   !stoppedBySilence &&
                   lastVoiceAt > 0 &&
-                  Date.now() - startedAt > 1200 &&
-                  Date.now() - lastVoiceAt > 900
+                  Date.now() - startedAt > 700 &&
+                  Date.now() - lastVoiceAt > 500
                 ) {
                   stoppedBySilence = true;
                   if (cycleTimer) clearTimeout(cycleTimer);
@@ -146,35 +148,46 @@ export function useAutoSpeechCapture({
             }
           };
 
-          recorder.onstop = async () => {
+          recorder.onstop = () => {
             if (rafId) cancelAnimationFrame(rafId);
             const blob = new Blob(chunks, {
               type: (recorder.mimeType || "audio/webm").split(";")[0],
             });
 
-            // Only send clips with actual voice energy (or if analyser wasn't supported)
-            const hasSpeech = !analyser || peakRms > 0.012;
-            if (!cancelled && !isMutedRef.current && hasSpeech && blob.size > 800) {
-              try {
-                setIsUploading(true);
-                const form = new FormData();
-                form.append("audio", blob, `${role}-live.webm`);
-                form.append("targetLanguage", targetLangRef.current || "en-IN");
-                const res = await apiRequest(endpoint, { method: "POST", body: form });
-                if (!cancelled && res) {
-                  onTurnRef.current?.(res);
-                }
-              } catch (err) {
-                if (!cancelled) {
-                  onErrorRef.current?.(err.message || "Sarvam AI live caption error.");
-                }
-              } finally {
-                if (!cancelled) setIsUploading(false);
-              }
+            // Immediately start recording the next segment so speech is never missed & lag stays <3s
+            if (!cancelled) {
+              cycleTimer = setTimeout(recordOneTurn, 30);
             }
 
-            if (!cancelled) {
-              cycleTimer = setTimeout(recordOneTurn, 150);
+            // Queue upload in strict chronological order without blocking microphone recording
+            const hasSpeech = !analyser || peakRms > 0.012;
+            if (!cancelled && !isMutedRef.current && hasSpeech && blob.size > 600) {
+              pendingUploads += 1;
+              setIsUploading(true);
+              const form = new FormData();
+              form.append("audio", blob, `${role}-live.webm`);
+              form.append("targetLanguage", targetLangRef.current || "auto");
+              uploadChain = uploadChain
+                .then(() => {
+                  if (cancelled) return null;
+                  return apiRequest(endpoint, { method: "POST", body: form });
+                })
+                .then((res) => {
+                  if (!cancelled && res) {
+                    onTurnRef.current?.(res);
+                  }
+                })
+                .catch((err) => {
+                  if (!cancelled) {
+                    onErrorRef.current?.(err.message || "Sarvam AI live caption error.");
+                  }
+                })
+                .finally(() => {
+                  pendingUploads = Math.max(0, pendingUploads - 1);
+                  if (!cancelled && pendingUploads === 0) {
+                    setIsUploading(false);
+                  }
+                });
             }
           };
 
@@ -183,12 +196,12 @@ export function useAutoSpeechCapture({
             rafId = requestAnimationFrame(sampleMeter);
           }
 
-          // Finalize valid standalone WebM clip every 4.2s
+          // Finalize valid standalone WebM clip every 2.2s max while speaking continuously
           cycleTimer = setTimeout(() => {
             if (recorder.state === "recording") {
               recorder.stop();
             }
-          }, 4200);
+          }, 2200);
         };
 
         recordOneTurn();

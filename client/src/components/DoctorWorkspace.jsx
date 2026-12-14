@@ -186,7 +186,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
       onError: (msg) => setErrorMsg(msg),
     });
 
-  // Poll visits & active visit every 1.2s for responsive WebRTC signaling & live subtitles
+  // Poll visits & active visit every 800ms for low-latency WebRTC signaling & live subtitles
   useEffect(() => {
     const timer = setInterval(async () => {
       try {
@@ -206,7 +206,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
       } catch {
         // ignore transient poll hiccup
       }
-    }, 1200);
+    }, 800);
 
     return () => clearInterval(timer);
   }, [selectedVisitId, targetLanguage, syncFromPolledVisit]);

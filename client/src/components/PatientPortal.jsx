@@ -147,7 +147,7 @@ export default function PatientPortal({ user, onLogout }) {
       onError: (msg) => setErrorMsg(msg),
     });
 
-  // Always poll patient visits every 1.2s (even when 0 visits initially) so incoming doctor calls ring immediately
+  // Always poll patient visits every 800ms for low-latency ringing & live subtitles
   useEffect(() => {
     const timer = setInterval(async () => {
       try {
@@ -176,7 +176,7 @@ export default function PatientPortal({ user, onLogout }) {
       } catch {
         // ignore transient poll errors
       }
-    }, 1200);
+    }, 800);
 
     return () => clearInterval(timer);
   }, [selectedVisitId, targetLanguage, syncFromPolledVisit]);
