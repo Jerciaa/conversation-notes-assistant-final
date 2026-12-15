@@ -320,7 +320,8 @@ router.post("/visits/:id/audio-turn", upload.single("audio"), async (req, res) =
     );
     return res.json({ visit: plainVisit, turn });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Audio turn processing failed." });
+    const status = err.statusCode === 429 || err.statusCode === 402 ? err.statusCode : 500;
+    return res.status(status).json({ error: err.message || "Audio turn processing failed." });
   } finally {
     if (req.file && Buffer.isBuffer(req.file.buffer)) {
       req.file.buffer.fill(0);

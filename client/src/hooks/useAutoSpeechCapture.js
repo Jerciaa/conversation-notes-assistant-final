@@ -3,8 +3,9 @@ import { apiRequest } from "../api";
 
 /**
  * Automatically captures discrete, complete WebM speech clips while a call is CONNECTED
- * and dual consent is GRANTED, gating on RMS speech energy so silence is not uploaded,
- * and sending each speech turn exclusively to Sarvam AI via the portal's audio-turn route.
+ * and dual consent is GRANTED.
+ * Fixes AudioContext suspended-state silent-drop bug, uses adaptive noise-floor VAD so
+ * silence/background noise does not waste Sarvam AI quota, and backs off on 429/402.
  */
 export function useAutoSpeechCapture({
   enabled,
@@ -24,6 +25,7 @@ export function useAutoSpeechCapture({
   const onErrorRef = useRef(onError);
   const targetLangRef = useRef(targetLanguage);
   const isMutedRef = useRef(isMuted);
+  const cooldownUntilRef = useRef(0);
 
   onTurnRef.current = onTurnProcessed;
   onErrorRef.current = onError;
@@ -47,16 +49,30 @@ export function useAutoSpeechCapture({
     let cycleTimer = null;
     let uploadChain = Promise.resolve();
     let pendingUploads = 0;
+    let noiseFloor = 0.01;
 
     const endpoint =
       role === "doctor"
         ? `/api/visits/${visitId}/audio-turn`
         : `/api/patient-portal/visits/${visitId}/audio-turn`;
 
+    const resumeAudioCtx = () => {
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", resumeAudioCtx, { passive: true });
+    window.addEventListener("keydown", resumeAudioCtx, { passive: true });
+
     async function startLoop() {
       try {
-        if (sharedStream && sharedStream.getAudioTracks().length > 0) {
-          const clonedTrack = sharedStream.getAudioTracks()[0].clone();
+        const liveTrack = sharedStream
+          ?.getAudioTracks()
+          .find((t) => t.readyState === "live");
+
+        if (liveTrack) {
+          const clonedTrack = liveTrack.clone();
+          clonedTrack.enabled = true;
           captureStream = new MediaStream([clonedTrack]);
           ownsStream = true;
         } else {
@@ -75,6 +91,9 @@ export function useAutoSpeechCapture({
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (AudioContextClass) {
           audioCtx = new AudioContextClass();
+          if (audioCtx.state === "suspended") {
+            await audioCtx.resume().catch(() => {});
+          }
           const source = audioCtx.createMediaStreamSource(captureStream);
           analyser = audioCtx.createAnalyser();
           analyser.fftSize = 512;
@@ -85,6 +104,13 @@ export function useAutoSpeechCapture({
 
         const recordOneTurn = () => {
           if (cancelled || !captureStream) return;
+
+          const activeTrack = captureStream
+            .getAudioTracks()
+            .find((t) => t.readyState === "live");
+          if (!activeTrack) {
+            return;
+          }
 
           const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
             ? "audio/webm;codecs=opus"
@@ -99,6 +125,7 @@ export function useAutoSpeechCapture({
           activeRecorder = recorder;
           const chunks = [];
           let peakRms = 0;
+          let voicedFrames = 0;
           let lastVoiceAt = 0;
           let stoppedBySilence = false;
           const startedAt = Date.now();
@@ -107,36 +134,52 @@ export function useAutoSpeechCapture({
           const sampleMeter = () => {
             if (cancelled || recorder.state !== "recording") return;
             if (analyser && dataArr) {
-              analyser.getByteTimeDomainData(dataArr);
-              let sumSq = 0;
-              for (let i = 0; i < dataArr.length; i += 1) {
-                const v = (dataArr[i] - 128) / 128;
-                sumSq += v * v;
+              if (audioCtx && audioCtx.state === "suspended") {
+                audioCtx.resume().catch(() => {});
               }
-              const rms = Math.sqrt(sumSq / dataArr.length);
-              if (!isMutedRef.current) {
-                if (rms > peakRms) peakRms = rms;
-                if (rms > 0.015) {
-                  lastVoiceAt = Date.now();
+              if (!audioCtx || audioCtx.state === "running") {
+                analyser.getByteTimeDomainData(dataArr);
+                let sumSq = 0;
+                for (let i = 0; i < dataArr.length; i += 1) {
+                  const v = (dataArr[i] - 128) / 128;
+                  sumSq += v * v;
                 }
-                setSpeechLevel(Math.min(100, Math.round(rms * 400)));
+                const rms = Math.sqrt(sumSq / dataArr.length);
 
-                // Fast Q&A turn segmentation: stop ~500ms after speaker pauses
-                if (
-                  !stoppedBySilence &&
-                  lastVoiceAt > 0 &&
-                  Date.now() - startedAt > 700 &&
-                  Date.now() - lastVoiceAt > 500
-                ) {
-                  stoppedBySilence = true;
-                  if (cycleTimer) clearTimeout(cycleTimer);
-                  if (recorder.state === "recording") {
-                    recorder.stop();
-                    return;
+                if (!isMutedRef.current) {
+                  // Track quiet ambient floor smoothly
+                  if (rms < noiseFloor) {
+                    noiseFloor = noiseFloor * 0.9 + rms * 0.1;
+                  } else if (rms < noiseFloor * 1.4) {
+                    noiseFloor = noiseFloor * 0.98 + rms * 0.02;
                   }
+
+                  const speechThreshold = Math.max(0.022, noiseFloor * 2.2);
+                  if (rms > peakRms) peakRms = rms;
+                  if (rms > speechThreshold) {
+                    voicedFrames += 1;
+                    lastVoiceAt = Date.now();
+                  }
+                  setSpeechLevel(Math.min(100, Math.round(rms * 420)));
+
+                  // Fast Q&A turn segmentation: stop ~450ms after speaker finishes a phrase
+                  if (
+                    !stoppedBySilence &&
+                    voicedFrames >= 3 &&
+                    lastVoiceAt > 0 &&
+                    Date.now() - startedAt > 750 &&
+                    Date.now() - lastVoiceAt > 450
+                  ) {
+                    stoppedBySilence = true;
+                    if (cycleTimer) clearTimeout(cycleTimer);
+                    if (recorder.state === "recording") {
+                      recorder.stop();
+                      return;
+                    }
+                  }
+                } else {
+                  setSpeechLevel(0);
                 }
-              } else {
-                setSpeechLevel(0);
               }
             }
             rafId = requestAnimationFrame(sampleMeter);
@@ -154,14 +197,22 @@ export function useAutoSpeechCapture({
               type: (recorder.mimeType || "audio/webm").split(";")[0],
             });
 
-            // Immediately start recording the next segment so speech is never missed & lag stays <3s
+            // Immediately start recording next segment so speech is never missed
             if (!cancelled) {
               cycleTimer = setTimeout(recordOneTurn, 30);
             }
 
-            // Queue upload in strict chronological order without blocking microphone recording
-            const hasSpeech = !analyser || peakRms > 0.012;
-            if (!cancelled && !isMutedRef.current && hasSpeech && blob.size > 600) {
+            // If AudioContext is running, gate on voiced speech frames to save Sarvam quota;
+            // if AudioContext stayed suspended in browser, do NOT silently drop audio!
+            const analyserRunning = Boolean(analyser && audioCtx && audioCtx.state === "running");
+            const speechThreshold = Math.max(0.022, noiseFloor * 2.2);
+            const hasSpeech = analyserRunning
+              ? voicedFrames >= 3 && peakRms > speechThreshold
+              : true;
+
+            const inCooldown = Date.now() < cooldownUntilRef.current;
+
+            if (!cancelled && !isMutedRef.current && !inCooldown && hasSpeech && blob.size > 900) {
               pendingUploads += 1;
               setIsUploading(true);
               const form = new FormData();
@@ -178,9 +229,11 @@ export function useAutoSpeechCapture({
                   }
                 })
                 .catch((err) => {
-                  if (!cancelled) {
-                    onErrorRef.current?.(err.message || "Sarvam AI live caption error.");
+                  if (cancelled) return;
+                  if (err?.status === 429 || err?.status === 402) {
+                    cooldownUntilRef.current = Date.now() + 20000;
                   }
+                  onErrorRef.current?.(err.message || "Sarvam AI live caption error.");
                 })
                 .finally(() => {
                   pendingUploads = Math.max(0, pendingUploads - 1);
@@ -196,12 +249,12 @@ export function useAutoSpeechCapture({
             rafId = requestAnimationFrame(sampleMeter);
           }
 
-          // Finalize valid standalone WebM clip every 2.2s max while speaking continuously
+          // Finalize standalone WebM clip every 3.0s max while speaking continuously
           cycleTimer = setTimeout(() => {
             if (recorder.state === "recording") {
               recorder.stop();
             }
-          }, 2200);
+          }, 3000);
         };
 
         recordOneTurn();
@@ -216,6 +269,8 @@ export function useAutoSpeechCapture({
 
     return () => {
       cancelled = true;
+      window.removeEventListener("pointerdown", resumeAudioCtx);
+      window.removeEventListener("keydown", resumeAudioCtx);
       setIsListening(false);
       setSpeechLevel(0);
       if (cycleTimer) clearTimeout(cycleTimer);

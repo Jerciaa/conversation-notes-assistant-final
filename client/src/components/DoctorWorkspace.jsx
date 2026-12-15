@@ -10,7 +10,6 @@ import {
   MicOff,
   Phone,
   PhoneOff,
-  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -71,6 +70,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
     patientSummary: "",
     followUpDate: "",
   });
+  const soapDirtyRef = useRef(false);
   const [sidebarTab, setSidebarTab] = useState("recent");
 
   // Manual single-turn Mic Capture (when not using auto call captions)
@@ -210,20 +210,22 @@ export default function DoctorWorkspace({ user, onLogout }) {
       } catch {
         // ignore transient poll hiccup
       }
-    }, 800);
+    }, isCallActive ? 750 : 1800);
 
     return () => clearInterval(timer);
-  }, [selectedVisitId, targetLanguage, syncFromPolledVisit]);
+  }, [selectedVisitId, targetLanguage, isCallActive, syncFromPolledVisit]);
 
   useEffect(() => {
+    soapDirtyRef.current = false;
     if (selectedVisitId) {
       loadSelectedVisit(selectedVisitId);
     }
   }, [selectedVisitId, targetLanguage, loadSelectedVisit]);
 
-  // Keep English SOAP draft editor synced with activeVisit and cleared on consent purge
+  // Automatically keep English SOAP draft synced with activeVisit unless Doctor manually edited fields
   useEffect(() => {
     if (!activeVisit) {
+      soapDirtyRef.current = false;
       setSoapFields({
         subjective: "",
         objective: "",
@@ -236,6 +238,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
     }
 
     if (activeVisit.consentStatus !== "GRANTED" && activeVisit.status !== "APPROVED") {
+      soapDirtyRef.current = false;
       setSoapFields({
         subjective: "",
         objective: "",
@@ -244,6 +247,10 @@ export default function DoctorWorkspace({ user, onLogout }) {
         patientSummary: "",
         followUpDate: "",
       });
+      return;
+    }
+
+    if (soapDirtyRef.current && activeVisit.status !== "APPROVED") {
       return;
     }
 
@@ -257,7 +264,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
       objective: src.objective || "",
       assessment: src.assessment || "",
       plan: src.plan || "",
-      patientSummary: activeVisit.approvedSoap?.patientSummary || prev.patientSummary || "",
+      patientSummary: activeVisit.approvedSoap?.patientSummary || src.plan || prev.patientSummary || "",
       followUpDate: activeVisit.followUpDate || prev.followUpDate || "",
     }));
   }, [
@@ -471,26 +478,9 @@ export default function DoctorWorkspace({ user, onLogout }) {
     }
   };
 
-  const handleGenerateSoap = async () => {
-    if (!activeVisit) return;
-    setLoadingAction(true);
-    setErrorMsg("");
-    try {
-      const res = await apiRequest(`/api/visits/${activeVisit._id}/soap/generate`, {
-        method: "POST",
-      });
-      setActiveVisit(res.visit);
-      setSoapFields((prev) => ({
-        ...prev,
-        ...(res.patientSummarySuggestion ? { patientSummary: res.patientSummarySuggestion } : {}),
-        ...(res.followUpSuggestion ? { followUpDate: res.followUpSuggestion } : {}),
-      }));
-      setNotice("English SOAP draft refreshed via Sarvam AI.");
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setLoadingAction(false);
-    }
+  const updateSoapField = (field, value) => {
+    soapDirtyRef.current = true;
+    setSoapFields((p) => ({ ...p, [field]: value }));
   };
 
   const handleApproveSoap = async () => {
@@ -502,6 +492,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
         method: "POST",
         body: JSON.stringify({ ...soapFields, approve: true }),
       });
+      soapDirtyRef.current = false;
       setActiveVisit(res.visit);
       setNotice("English SOAP note approved and shared to Patient Portal.");
       loadInitialData();
@@ -520,6 +511,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
       const res = await apiRequest(`/api/visits/${activeVisit._id}/soap/reject`, {
         method: "POST",
       });
+      soapDirtyRef.current = false;
       setActiveVisit(res.visit);
       setSoapFields({
         subjective: "",
@@ -1137,26 +1129,15 @@ export default function DoctorWorkspace({ user, onLogout }) {
                     </div>
                   )}
 
-                {/* English Clinical SOAP Note */}
+                {/* English Clinical SOAP Note (Auto-Generated Live in English) */}
                 <div className="card">
                   <div className="card-title-row">
                     <h3 className="card-title">
                       <CheckCircle2 size={17} color="#6d28d9" />
-                      English Clinical SOAP Note (Strictly English)
+                      English Clinical SOAP Note (Auto-Generated)
                     </h3>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="btn btn-outline-purple btn-sm"
-                        onClick={handleGenerateSoap}
-                        disabled={
-                          loadingAction ||
-                          activeVisit.consentStatus !== "GRANTED" ||
-                          (activeVisit.dialogues || []).length === 0
-                        }
-                      >
-                        <RefreshCw size={13} /> Generate / Refresh SOAP
-                      </button>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                      <span className="pill pill-purple">Auto-Updated</span>
                       <button
                         type="button"
                         className="btn btn-outline btn-sm"
@@ -1173,9 +1154,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       <textarea
                         className="textarea-control"
                         value={soapFields.subjective}
-                        onChange={(e) =>
-                          setSoapFields((p) => ({ ...p, subjective: e.target.value }))
-                        }
+                        onChange={(e) => updateSoapField("subjective", e.target.value)}
                       />
                     </div>
                     <div>
@@ -1183,9 +1162,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       <textarea
                         className="textarea-control"
                         value={soapFields.objective}
-                        onChange={(e) =>
-                          setSoapFields((p) => ({ ...p, objective: e.target.value }))
-                        }
+                        onChange={(e) => updateSoapField("objective", e.target.value)}
                       />
                     </div>
                     <div>
@@ -1193,9 +1170,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       <textarea
                         className="textarea-control"
                         value={soapFields.assessment}
-                        onChange={(e) =>
-                          setSoapFields((p) => ({ ...p, assessment: e.target.value }))
-                        }
+                        onChange={(e) => updateSoapField("assessment", e.target.value)}
                       />
                     </div>
                     <div>
@@ -1203,9 +1178,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       <textarea
                         className="textarea-control"
                         value={soapFields.plan}
-                        onChange={(e) =>
-                          setSoapFields((p) => ({ ...p, plan: e.target.value }))
-                        }
+                        onChange={(e) => updateSoapField("plan", e.target.value)}
                       />
                     </div>
                   </div>
@@ -1216,9 +1189,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       className="textarea-control"
                       placeholder="Plain-language English instructions shown in the Patient Portal..."
                       value={soapFields.patientSummary}
-                      onChange={(e) =>
-                        setSoapFields((p) => ({ ...p, patientSummary: e.target.value }))
-                      }
+                      onChange={(e) => updateSoapField("patientSummary", e.target.value)}
                     />
                   </div>
 
@@ -1232,9 +1203,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
                       className="input-control"
                       placeholder="e.g., 2026-12-21 or In 1 week"
                       value={soapFields.followUpDate}
-                      onChange={(e) =>
-                        setSoapFields((p) => ({ ...p, followUpDate: e.target.value }))
-                      }
+                      onChange={(e) => updateSoapField("followUpDate", e.target.value)}
                     />
                   </div>
 

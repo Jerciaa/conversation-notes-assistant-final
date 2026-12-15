@@ -285,7 +285,7 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.equal(grantRes.status, 200);
   assert.equal(grantRes.data.visit.consentStatus, "GRANTED");
 
-  // Turn 1: Doctor speaks English
+  // Turn 1: Doctor speaks English -> automatic English soapDraft updates immediately without extra filler points
   const turn1 = await api(
     `/api/visits/${visitId}/text-turn`,
     {
@@ -296,6 +296,7 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   );
   assert.equal(turn1.status, 200);
   assert.equal(turn1.data.turn.detectedLanguage, "en-IN");
+  assert.equal(turn1.data.visit.soapDraft.plan, "What brings you in today?");
 
   // Turn 2: Patient sends audio in Hindi -> Sarvam STT detects hi-IN autonomously (new Patient paragraph)
   const audioForm = new FormData();

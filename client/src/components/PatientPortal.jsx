@@ -189,10 +189,10 @@ export default function PatientPortal({ user, onLogout }) {
       } catch {
         // ignore transient poll errors
       }
-    }, 800);
+    }, isRinging || callStatus === "CONNECTED" ? 750 : 1500);
 
     return () => clearInterval(timer);
-  }, [selectedVisitId, targetLanguage, syncFromPolledVisit]);
+  }, [selectedVisitId, targetLanguage, isRinging, callStatus, syncFromPolledVisit]);
 
   useEffect(() => {
     if (selectedVisitId) {

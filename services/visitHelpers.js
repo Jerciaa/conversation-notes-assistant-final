@@ -1,7 +1,13 @@
 const crypto = require("crypto");
 const Visit = require("../models/Visit");
 const Patient = require("../models/Patient");
-const { generateEnglishSoapNote, translateTextWithSarvam } = require("./aiService");
+const {
+  buildDeterministicEnglishSoap,
+  generateEnglishSoapNote,
+  translateTextWithSarvam,
+} = require("./aiService");
+
+const lastSoapLlmRunAt = new Map();
 
 function formatRoleDialogueSummary(dialogues = []) {
   return dialogues
@@ -22,6 +28,15 @@ function formatTranscript(dialogues = []) {
 }
 
 function refreshSoapDraftInBackground(visitId, dialogues, visitType) {
+  const key = String(visitId);
+  const now = Date.now();
+  const prev = lastSoapLlmRunAt.get(key) || 0;
+  // Throttle LLM SOAP polish to at most once per 12s per visit to preserve Sarvam API quota
+  if (now - prev < 12000) {
+    return;
+  }
+  lastSoapLlmRunAt.set(key, now);
+
   generateEnglishSoapNote(dialogues, visitType)
     .then((soap) =>
       Visit.findOneAndUpdate(
@@ -185,6 +200,7 @@ async function appendTurnToVisit(visit, turn) {
 
   const dialogueSummary = formatRoleDialogueSummary(savedVisit.dialogues);
   const transcript = formatTranscript(savedVisit.dialogues);
+  const instantSoap = buildDeterministicEnglishSoap(savedVisit.dialogues, savedVisit.visitType);
 
   const updatedVisit = await Visit.findOneAndUpdate(
     { _id: visit._id, consentStatus: "GRANTED" },
@@ -192,6 +208,13 @@ async function appendTurnToVisit(visit, turn) {
       $set: {
         dialogueSummary,
         transcript,
+        soapDraft: {
+          subjective: instantSoap.subjective,
+          objective: instantSoap.objective,
+          assessment: instantSoap.assessment,
+          plan: instantSoap.plan,
+        },
+        ...(instantSoap.followUpDate ? { followUpDate: instantSoap.followUpDate } : {}),
       },
     },
     { new: true }
@@ -199,7 +222,7 @@ async function appendTurnToVisit(visit, turn) {
     .populate("doctorId", "name email specialty role")
     .populate("patientId", "name patientCode availabilityStatus age gender");
 
-  // Run LLM SOAP update asynchronously so live subtitles return immediately without lag
+  // Throttled Sarvam LLM refinement runs asynchronously without blocking subtitles
   refreshSoapDraftInBackground(visit._id, savedVisit.dialogues, savedVisit.visitType);
 
   return updatedVisit;

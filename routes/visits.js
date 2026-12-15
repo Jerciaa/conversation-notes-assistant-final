@@ -355,7 +355,8 @@ router.post("/:id/audio-turn", upload.single("audio"), async (req, res) => {
     return res.json({ visit: plainVisit, turn });
   } catch (err) {
     console.error("Doctor audio-turn error:", err);
-    return res.status(500).json({ error: err.message || "Audio processing failed." });
+    const status = err.statusCode === 429 || err.statusCode === 402 ? err.statusCode : 500;
+    return res.status(status).json({ error: err.message || "Audio processing failed." });
   } finally {
     // Strictly zero raw audio buffer retention in memory
     if (req.file && Buffer.isBuffer(req.file.buffer)) {

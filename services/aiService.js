@@ -182,7 +182,7 @@ async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", file
     body: makeForm(activeSttModel, "transcribe"),
   });
 
-  if (!transcribeResp.ok && activeSttModel !== "saaras:v3") {
+  if (!transcribeResp.ok && transcribeResp.status !== 429 && transcribeResp.status !== 402 && activeSttModel !== "saaras:v3") {
     const fallbackResp = await fetch(`${SARVAM_BASE_URL}/speech-to-text`, {
       method: "POST",
       headers: {
@@ -198,7 +198,13 @@ async function transcribeAudioWithSarvam({ buffer, mimeType = "audio/webm", file
 
   if (!transcribeResp.ok) {
     const errBody = await transcribeResp.text().catch(() => "");
-    throw new Error(`Sarvam STT failed (${transcribeResp.status}): ${errBody || "Unknown error"}`);
+    const err = new Error(
+      transcribeResp.status === 429 || transcribeResp.status === 402
+        ? `Sarvam AI quota/rate limit reached (${transcribeResp.status}). Pausing live speech capture briefly.`
+        : `Sarvam STT failed (${transcribeResp.status}): ${errBody || "Unknown error"}`
+    );
+    err.statusCode = transcribeResp.status;
+    throw err;
   }
 
   const transcribeData = await transcribeResp.json();
@@ -361,30 +367,18 @@ function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care
     .map((d) => d.englishText || d.originalText)
     .filter(Boolean);
 
-  const subjective =
-    patientTurns.length > 0
-      ? patientTurns.join(" ")
-      : "No patient symptoms recorded yet.";
-  const objective = `Teleconsultation (${visitType}) conducted with dual consent active. ${
-    doctorTurns.length > 0
-      ? `Clinician inquiry documented across ${doctorTurns.length} turn(s).`
-      : "Awaiting clinician physical/objective findings."
-  }`;
-  const assessment =
-    patientTurns.length > 0
-      ? `Clinical evaluation for reported concerns: ${patientTurns.join(" ")}`
-      : "Pending clinical assessment.";
-  const plan =
-    doctorTurns.length > 0
-      ? doctorTurns.join(" ")
-      : "Continue monitoring symptoms, maintain hydration, and follow up as advised by clinician.";
+  const doctorText = doctorTurns.join(" ");
+  const patientText = patientTurns.join(" ");
 
-  const patientSummary =
-    patientTurns.length > 0
-      ? `Summary of your ${visitType}: ${plan}`
-      : "Consultation notes will appear here after clinical review.";
-
-  const followUpDate = extractFollowUpFromText(plan);
+  const subjective = patientText;
+  const objectiveMatch = doctorText.match(
+    /[^.?!]*\b(?:bp|blood pressure|temp(?:erature)?|pulse|spo2|heart rate|exam|vitals|reading|mg\/dl|fever of)\b[^.?!]*[.?!]?/gi
+  );
+  const objective = objectiveMatch ? objectiveMatch.join(" ").trim() : "";
+  const assessment = patientText ? `Reported: ${patientText}` : "";
+  const plan = doctorText;
+  const patientSummary = doctorText;
+  const followUpDate = extractFollowUpFromText(doctorText);
 
   return {
     subjective,
@@ -397,8 +391,8 @@ function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care
 }
 
 /**
- * Generates structured English SOAP note using Sarvam AI Chat Completions (/v2/chat/completions),
- * with deterministic local fallback when offline/unkeyed.
+ * Generates structured English SOAP note strictly from what Doctor & Patient stated
+ * (no invented extra bullet points), using Sarvam AI Chat Completions when available.
  */
 async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care Follow-up") {
   if (!Array.isArray(dialogues) || dialogues.length === 0) {
@@ -430,13 +424,13 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
       },
       body: JSON.stringify({
         model: SARVAM_CHAT_MODEL,
-        temperature: 0.2,
-        max_tokens: 750,
+        temperature: 0.1,
+        max_tokens: 650,
         messages: [
           {
             role: "system",
             content:
-              "You are a clinical documentation assistant. Convert the consultation dialogue into a clear, accurate clinical SOAP note written STRICTLY in English. Return a valid JSON object ONLY with exact keys: subjective, objective, assessment, plan, patientSummary, followUpDate (string with any mentioned follow-up date or timeframe in English, or empty string '' if none mentioned).",
+              "You are a clinical scribe. Organize ONLY what the Doctor and Patient explicitly said in English into a valid JSON object with exact keys: subjective, objective, assessment, plan, patientSummary, followUpDate. STRICT RULES: Do NOT add extra bullet points, extra advice, or diagnoses that were not spoken. Keep the Doctor's exact notes/instructions in plan/assessment/objective as stated. Leave any unmentioned field as ''.",
           },
           {
             role: "user",
@@ -461,12 +455,12 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
     const fallback = buildDeterministicEnglishSoap(dialogues, visitType);
 
     return {
-      subjective: String(parsed.subjective || fallback.subjective).trim(),
-      objective: String(parsed.objective || fallback.objective).trim(),
-      assessment: String(parsed.assessment || fallback.assessment).trim(),
-      plan: String(parsed.plan || fallback.plan).trim(),
-      patientSummary: String(parsed.patientSummary || fallback.patientSummary).trim(),
-      followUpDate: String(parsed.followUpDate || fallback.followUpDate || "").trim(),
+      subjective: String(parsed.subjective ?? fallback.subjective).trim(),
+      objective: String(parsed.objective ?? fallback.objective).trim(),
+      assessment: String(parsed.assessment ?? fallback.assessment).trim(),
+      plan: String(parsed.plan ?? fallback.plan).trim(),
+      patientSummary: String(parsed.patientSummary ?? fallback.patientSummary).trim(),
+      followUpDate: String(parsed.followUpDate ?? fallback.followUpDate ?? "").trim(),
     };
   } catch (err) {
     console.warn("Sarvam SOAP generation fallback used:", err.message);
@@ -481,5 +475,6 @@ module.exports = {
   translateTextWithSarvam,
   transcribeAudioWithSarvam,
   processConsultationTurn,
+  buildDeterministicEnglishSoap,
   generateEnglishSoapNote,
 };
