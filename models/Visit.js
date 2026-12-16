@@ -41,6 +41,7 @@ const soapFieldsSchema = new mongoose.Schema(
     objective: { type: String, default: "" },
     assessment: { type: String, default: "" },
     plan: { type: String, default: "" },
+    patientSummary: { type: String, default: "" },
   },
   { _id: false }
 );
@@ -137,7 +138,7 @@ visitSchema.methods.purgeUnapprovedData = function purgeUnapprovedData() {
   this.lastSpeakerLanguages = { doctor: null, patient: null };
   this.followUpDate = "";
   this.followUpNotes = "";
-  this.soapDraft = { subjective: "", objective: "", assessment: "", plan: "" };
+  this.soapDraft = { subjective: "", objective: "", assessment: "", plan: "", patientSummary: "" };
   this.zeroStoragePurgedAt = new Date();
 
   this.markModified("subtitles");

@@ -33,7 +33,7 @@ function refreshSoapDraftInBackground(visitId, visitType) {
     clearTimeout(pendingSoapTimers.get(key));
   }
 
-  // Trailing debounce (1.8s) ensures the latest complete conversation always receives
+  // Trailing debounce (800ms) ensures the latest complete conversation always receives
   // professional third-person Sarvam LLM SOAP synthesis without spamming intermediate chunks
   const timer = setTimeout(async () => {
     pendingSoapTimers.delete(key);
@@ -52,6 +52,7 @@ function refreshSoapDraftInBackground(visitId, visitType) {
               objective: soap.objective,
               assessment: soap.assessment,
               plan: soap.plan,
+              patientSummary: soap.patientSummary,
             },
             ...(soap.followUpDate ? { followUpDate: soap.followUpDate } : {}),
           },
@@ -60,7 +61,7 @@ function refreshSoapDraftInBackground(visitId, visitType) {
     } catch (err) {
       console.warn("Background SOAP draft refresh warning:", err.message);
     }
-  }, 1800);
+  }, 800);
 
   timer.unref?.();
   pendingSoapTimers.set(key, timer);
@@ -220,6 +221,7 @@ async function appendTurnToVisit(visit, turn) {
           objective: instantSoap.objective,
           assessment: instantSoap.assessment,
           plan: instantSoap.plan,
+          patientSummary: instantSoap.patientSummary,
         },
         ...(instantSoap.followUpDate ? { followUpDate: instantSoap.followUpDate } : {}),
       },
@@ -577,7 +579,13 @@ async function updateVisitConsent({ visitId, actorRole, granted }) {
     updateFields.dialogues = [];
     updateFields.detectedLanguages = [];
     updateFields.lastSpeakerLanguages = { doctor: null, patient: null };
-    updateFields.soapDraft = { subjective: "", objective: "", assessment: "", plan: "" };
+    updateFields.soapDraft = {
+      subjective: "",
+      objective: "",
+      assessment: "",
+      plan: "",
+      patientSummary: "",
+    };
     updateFields.zeroStoragePurgedAt = new Date();
   } else if (existing.status === "PURGED") {
     updateFields.status = "IN_PROGRESS";
@@ -604,7 +612,7 @@ async function withdrawAndPurgeVisit(visitId) {
         dialogues: [],
         detectedLanguages: [],
         lastSpeakerLanguages: { doctor: null, patient: null },
-        soapDraft: { subjective: "", objective: "", assessment: "", plan: "" },
+        soapDraft: { subjective: "", objective: "", assessment: "", plan: "", patientSummary: "" },
         zeroStoragePurgedAt: new Date(),
       },
     },

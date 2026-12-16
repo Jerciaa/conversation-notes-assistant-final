@@ -264,7 +264,12 @@ export default function DoctorWorkspace({ user, onLogout }) {
       objective: src.objective || "",
       assessment: src.assessment || "",
       plan: src.plan || "",
-      patientSummary: activeVisit.approvedSoap?.patientSummary || src.plan || prev.patientSummary || "",
+      patientSummary:
+        activeVisit.approvedSoap?.patientSummary ||
+        activeVisit.soapDraft?.patientSummary ||
+        src.plan ||
+        prev.patientSummary ||
+        "",
       followUpDate: activeVisit.followUpDate || prev.followUpDate || "",
     }));
   }, [
@@ -276,6 +281,7 @@ export default function DoctorWorkspace({ user, onLogout }) {
     activeVisit?.soapDraft?.objective,
     activeVisit?.soapDraft?.assessment,
     activeVisit?.soapDraft?.plan,
+    activeVisit?.soapDraft?.patientSummary,
     activeVisit?.status,
   ]);
 

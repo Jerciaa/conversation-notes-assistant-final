@@ -373,30 +373,82 @@ function extractFollowUpFromText(text = "") {
   return "";
 }
 
-function splitCleanSentences(text = "") {
+function splitCleanSentences(text = "", keepYesNo = false) {
   return String(text || "")
-    .split(/(?<=[.?!])\s+/)
+    .split(/(?<=[.?!])\s+|\n+/)
     .map((s) => s.trim())
     .filter(Boolean)
-    .filter(
-      (s) =>
-        !/^(?:hello|hi|hey|good\s+(?:morning|afternoon|evening)|okay|ok|yes|no|yeah|sure|thank\s+you|thanks|bye|goodbye)[.!,\s]*$/i.test(
+    .filter((s) => {
+      if (
+        /^(?:hello|hi|hey|good\s+(?:morning|afternoon|evening)|okay|ok|alright|sure|fine|thank\s+you|thanks|bye|goodbye|doctor|please)[.!,\s]*$/i.test(
           s
         )
-    );
+      ) {
+        return false;
+      }
+      if (!keepYesNo && /^(?:yes|yeah|yep|no|nope)[.!,\s]*$/i.test(s)) {
+        return false;
+      }
+      return true;
+    });
 }
 
-function convertPatientSentenceToThirdPerson(sentence) {
-  let s = sentence
-    .replace(/^(?:hello|hi|hey|doctor|dr\.?)[,\s]+/i, "")
+function stripConversationalPrefix(s) {
+  return s
+    .replace(
+      /^(?:hello|hi|hey|good\s+(?:morning|afternoon|evening)|doctor|dr\.?|okay|ok|alright|well|so|actually)[,\s]+/i,
+      ""
+    )
+    .trim();
+}
+
+function convertPatientSentenceToThirdPerson(sentence, precedingDoctorQuestion = "") {
+  const raw = stripConversationalPrefix(sentence);
+  if (!raw || raw.endsWith("?")) return "";
+
+  // Handle short affirmative/negative answers by pairing with preceding Doctor question
+  if (/^(?:yes|yeah|yep|correct|true)\b[.,!\s]*(.*)$/i.test(raw)) {
+    const rest = raw.replace(/^(?:yes|yeah|yep|correct|true)\b[.,!\s]*/i, "").trim();
+    if (!rest && precedingDoctorQuestion) {
+      const qTopic = precedingDoctorQuestion
+        .replace(/^(?:do\s+you\s+have|are\s+you\s+having|did\s+you\s+experience|any)\s+/i, "")
+        .replace(/\?+$/, "")
+        .trim();
+      if (qTopic) return `The patient confirms ${qTopic.toLowerCase()}.`;
+    }
+    if (rest) return convertPatientSentenceToThirdPerson(rest, precedingDoctorQuestion);
+    return "";
+  }
+
+  if (/^(?:no|nope|none|not really|never)\b[.,!\s]*(.*)$/i.test(raw)) {
+    const rest = raw.replace(/^(?:no|nope|none|not really|never)\b[.,!\s]*/i, "").trim();
+    if (!rest && precedingDoctorQuestion) {
+      const qTopic = precedingDoctorQuestion
+        .replace(/^(?:do\s+you\s+have|are\s+you\s+having|did\s+you\s+experience|any)\s+/i, "")
+        .replace(/\?+$/, "")
+        .trim();
+      if (qTopic) return `The patient denies ${qTopic.toLowerCase()}.`;
+    }
+    if (rest) {
+      return convertPatientSentenceToThirdPerson(`I do not have ${rest}`, precedingDoctorQuestion);
+    }
+    return "";
+  }
+
+  let s = raw
+    .replace(/\bI\s+do\s+not\s+have\b/gi, "the patient denies")
+    .replace(/\bI\s+don't\s+have\b/gi, "the patient denies")
     .replace(/\bI\s+have\s+been\s+having\b/gi, "the patient has been experiencing")
     .replace(/\bI've\s+been\s+having\b/gi, "the patient has been experiencing")
+    .replace(/\bI\s+have\s+had\b/gi, "the patient has had")
     .replace(/\bI\s+have\b/gi, "the patient has")
     .replace(/\bI've\b/gi, "the patient has")
+    .replace(/\bI\s+am\s+having\b/gi, "the patient is experiencing")
     .replace(/\bI\s+am\b/gi, "the patient is")
     .replace(/\bI'm\b/gi, "the patient is")
     .replace(/\bI\s+was\b/gi, "the patient was")
     .replace(/\bI\s+feel\b/gi, "the patient feels")
+    .replace(/\bI\s+also\b/gi, "the patient also")
     .replace(/\bI\b/gi, "the patient")
     .replace(/\bmy\b/gi, "their")
     .replace(/\bme\b/gi, "the patient")
@@ -413,12 +465,21 @@ function convertPatientSentenceToThirdPerson(sentence) {
 }
 
 function convertDoctorInstructionToThirdPerson(sentence) {
-  const trimmed = sentence.trim();
+  const trimmed = stripConversationalPrefix(sentence.trim());
   if (!trimmed || trimmed.endsWith("?")) return "";
-  if (/^(?:how\s+are\s+you|what\s+brings\s+you|tell\s+me)/i.test(trimmed)) return "";
+  if (
+    /^(?:how\s+are\s+you|what\s+brings\s+you|tell\s+me|can\s+you\s+tell|let\s+me\s+know|hello|hi)\b/i.test(
+      trimmed
+    )
+  ) {
+    return "";
+  }
 
   let s = trimmed
-    .replace(/^(?:please\s+|kindly\s+|you\s+should\s+|you\s+can\s+|you\s+need\s+to\s+|make\s+sure\s+to\s+)/i, "")
+    .replace(
+      /^(?:please\s+|kindly\s+|you\s+should\s+|you\s+can\s+|you\s+must\s+|you\s+need\s+to\s+|i\s+(?:am\s+)?advis(?:e|ing)\s+(?:you\s+)?to\s+|i\s+recommend\s+(?:that\s+you\s+)?|make\s+sure\s+(?:you\s+)?to?\s*)/i,
+      ""
+    )
     .replace(/\byour\b/gi, "their")
     .replace(/\byou\b/gi, "the patient")
     .trim();
@@ -430,55 +491,84 @@ function convertDoctorInstructionToThirdPerson(sentence) {
 }
 
 function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care Follow-up") {
-  const patientTurns = dialogues
-    .filter((d) => d.speakerRole === "patient")
-    .map((d) => d.englishText || d.originalText)
-    .filter(Boolean);
-  const doctorTurns = dialogues
-    .filter((d) => d.speakerRole === "doctor")
-    .map((d) => d.englishText || d.originalText)
-    .filter(Boolean);
+  const allEnglishLines = dialogues.map((d) => ({
+    role: d.speakerRole,
+    text: (d.englishText || d.originalText || "").trim(),
+  }));
 
-  const doctorText = doctorTurns.join(" ");
-  const patientText = patientTurns.join(" ");
-
-  const patientSentences = splitCleanSentences(patientText).filter((s) => !s.endsWith("?"));
-  const subjective = patientSentences.map(convertPatientSentenceToThirdPerson).filter(Boolean).join(" ");
+  const subjectivePoints = [];
+  const objectivePoints = [];
+  const assessmentPoints = [];
+  const planPoints = [];
 
   const objectiveRegex =
     /\b(?:bp|blood pressure|temp(?:erature)?|pulse|spo2|heart rate|respiratory|exam(?:ination)?|vitals|reading|mg\/dl|fever of|\d{2,3}\s*\/\s*\d{2,3}|\d{2,3}\.\d\s*°?[fc])\b/i;
-  const doctorSentences = splitCleanSentences(doctorText);
-  const objectiveSentences = doctorSentences.filter((s) => objectiveRegex.test(s) && !s.endsWith("?"));
-  const objective = objectiveSentences
-    .map((s) => {
-      const cleaned = s.replace(/\byour\b/gi, "the patient's").replace(/\byou\b/gi, "the patient").trim();
-      return /[.?!]$/.test(cleaned) ? cleaned : `${cleaned}.`;
-    })
-    .join(" ");
+  const diagnosisRegex =
+    /\b(?:diagnos|suspect|likely|consistent with|appears to be|impression|assessment|acute|viral|infection|hypertension|gastritis|migraine|cephalalgia)\b/i;
 
-  const diagnosisRegex = /\b(?:diagnos|suspect|likely|consistent with|appears to be|acute|viral|infection|hypertension|gastritis|migraine)\b/i;
-  const doctorAssessment = doctorSentences.filter((s) => diagnosisRegex.test(s) && !s.endsWith("?"));
-  const assessment =
-    doctorAssessment.length > 0
-      ? doctorAssessment
-          .map((s) => s.replace(/\byour\b/gi, "the patient's").replace(/\byou\b/gi, "the patient"))
-          .join(" ")
-      : subjective
-      ? `Clinical evaluation based on the patient's reported presentation (${visitType}).`
+  let lastDoctorQuestion = "";
+
+  for (const turn of allEnglishLines) {
+    const sentences = splitCleanSentences(turn.text, turn.role === "patient");
+    if (turn.role === "doctor") {
+      for (const s of sentences) {
+        if (s.endsWith("?")) {
+          lastDoctorQuestion = s;
+          continue;
+        }
+        if (objectiveRegex.test(s)) {
+          const cleaned = s
+            .replace(/\byour\b/gi, "the patient's")
+            .replace(/\byou\b/gi, "the patient")
+            .trim();
+          objectivePoints.push(/[.?!]$/.test(cleaned) ? cleaned : `${cleaned}.`);
+        } else if (diagnosisRegex.test(s)) {
+          const cleaned = s
+            .replace(/\byour\b/gi, "the patient's")
+            .replace(/\byou\b/gi, "the patient")
+            .trim();
+          assessmentPoints.push(/[.?!]$/.test(cleaned) ? cleaned : `${cleaned}.`);
+        } else {
+          const planLine = convertDoctorInstructionToThirdPerson(s);
+          if (planLine) planPoints.push(planLine);
+        }
+      }
+    } else {
+      for (const s of sentences) {
+        if (objectiveRegex.test(s) && /\d/.test(s)) {
+          const subjLine = convertPatientSentenceToThirdPerson(s, lastDoctorQuestion);
+          if (subjLine) subjectivePoints.push(subjLine);
+          const objLine = `Patient-reported measurement: ${s.replace(/\bmy\b/gi, "their")}`;
+          objectivePoints.push(/[.?!]$/.test(objLine) ? objLine : `${objLine}.`);
+        } else {
+          const subjLine = convertPatientSentenceToThirdPerson(s, lastDoctorQuestion);
+          if (subjLine) subjectivePoints.push(subjLine);
+        }
+      }
+    }
+  }
+
+  const subjective = subjectivePoints.join(" ");
+  const objective =
+    objectivePoints.length > 0
+      ? objectivePoints.join(" ")
+      : allEnglishLines.length > 0
+      ? "No vital signs or physical examination findings documented during teleconsultation."
       : "";
+  const assessment =
+    assessmentPoints.length > 0
+      ? assessmentPoints.join(" ")
+      : subjective
+      ? `Clinical evaluation for reported symptoms during ${visitType}.`
+      : "";
+  const plan =
+    planPoints.length > 0
+      ? planPoints.map((p, idx) => `${idx + 1}. ${p}`).join("\n")
+      : "";
+  const patientSummary = planPoints.join(" ");
 
-  const planSentences = doctorSentences
-    .filter((s) => !objectiveRegex.test(s) && !diagnosisRegex.test(s))
-    .map(convertDoctorInstructionToThirdPerson)
-    .filter(Boolean);
-  const plan = planSentences.join(" ");
-
-  const patientSummary = doctorSentences
-    .filter((s) => !s.endsWith("?"))
-    .join(" ")
-    .trim();
-
-  const followUpDate = extractFollowUpFromText(`${doctorText} ${patientText}`);
+  const combinedText = allEnglishLines.map((l) => l.text).join(" ");
+  const followUpDate = extractFollowUpFromText(combinedText);
 
   return {
     subjective,
@@ -490,9 +580,25 @@ function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care
   };
 }
 
+function extractJsonFromModelOutput(rawText = "") {
+  const withoutThink = String(rawText || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/```json\s*/gi, "")
+    .replace(/```\s*/g, "")
+    .trim();
+  const match = withoutThink.match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    return JSON.parse(match[0]);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Generates structured third-person medical English SOAP note strictly from what Doctor & Patient stated
- * (no raw dialogue quotes and no invented extra points), using Sarvam AI Chat Completions when available.
+ * Generates structured third-person medical English SOAP note strictly evaluating the entire
+ * conversation line-by-line (no raw dialogue quotes, no filler, no unstated points),
+ * using Sarvam AI Chat Completions when available.
  */
 async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care Follow-up") {
   if (!Array.isArray(dialogues) || dialogues.length === 0) {
@@ -506,8 +612,8 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
     };
   }
 
-  const roleLabeledEnglish = dialogues
-    .map((d) => `${d.speakerLabel}: ${d.englishText || d.originalText}`)
+  const lineByLineDialogue = dialogues
+    .map((d, idx) => `[Turn ${idx + 1}] ${d.speakerLabel}: ${d.englishText || d.originalText}`)
     .join("\n");
 
   const apiKey = getSarvamApiKey();
@@ -515,57 +621,84 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
     return buildDeterministicEnglishSoap(dialogues, visitType);
   }
 
-  try {
-    const response = await fetch(`${SARVAM_BASE_URL}/v2/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "api-subscription-key": apiKey,
-      },
-      body: JSON.stringify({
-        model: SARVAM_CHAT_MODEL,
-        temperature: 0.1,
-        max_tokens: 700,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are a professional medical clinical scribe. Convert the consultation dialogue into a formal, concise English medical SOAP note written STRICTLY in THIRD-PERSON REPORTED SPEECH (never quote first-person 'I' or second-person 'you' dialogue or conversational greetings/questions). Return valid JSON ONLY with exact keys: subjective, objective, assessment, plan, patientSummary, followUpDate. RULES: (1) subjective: third-person medical summary of symptoms and history reported by the patient (e.g., 'The patient reports...'). (2) objective: third-person clinical vitals/observations stated by the clinician; '' if none stated. (3) assessment: concise third-person clinical assessment strictly from what was discussed; do NOT invent unstated diagnoses. (4) plan: third-person clinical management/medications/instructions ordered by the clinician (e.g., 'The patient was advised to...'); do NOT invent extra bullet points or unstated advice. (5) patientSummary: clear English summary of instructions for the patient. (6) followUpDate: extract any mentioned next appointment or follow-up date/timeframe (e.g., '2026-12-22', 'Next Monday', 'In 1 week'); '' if none mentioned.",
-          },
-          {
-            role: "user",
-            content: `Visit Type: ${visitType}\n\nDialogue (English):\n${roleLabeledEnglish}`,
-          },
-        ],
-      }),
-    });
+  const messages = [
+    {
+      role: "system",
+      content: [
+        "You are an attending clinical medical scribe.",
+        "Evaluate the ENTIRE consultation dialogue strictly line by line and synthesize a formal, concise medical SOAP note in English.",
+        "Return ONLY a single valid JSON object with exact keys: subjective, objective, assessment, plan, patientSummary, followUpDate.",
+        "STRICT PROFESSIONAL RULES:",
+        "1. THIRD-PERSON REPORTED SPEECH ONLY: Never copy raw dialogue, quotes, greetings ('Hello', 'Okay'), or first/second-person pronouns ('I', 'my', 'you', 'your'). Write clinical medical prose ('The patient reports...', 'The patient denies...', 'Advised the patient to...').",
+        "2. LINE-BY-LINE CONTEXTUAL EVALUATION: Resolve every clinician question + patient answer pair accurately (e.g., if Doctor asks 'Do you have fever?' and Patient says 'Yes, 101 for two days', document 'The patient reports a two-day history of fever (101°F).').",
+        "3. NO UNNECESSARY OR INVENTED INFORMATION: Only include symptoms, measurements, diagnoses, medications, and instructions explicitly stated in the consultation. Never fabricate vitals, exams, tests, or extra advice.",
+        "4. objective: Document only explicitly stated vitals/readings/observations; if none were stated, write 'No vital signs or physical examination findings documented during teleconsultation.'",
+        "5. assessment: Concise third-person clinical impression strictly grounded in the stated findings.",
+        "6. plan: Clear numbered clinical instructions/medications/follow-up ordered by the clinician ('1. ...\\n2. ...'); '' if none given yet.",
+        "7. patientSummary: Clear, concise English care instructions for the patient.",
+        "8. followUpDate: Exact next appointment or follow-up date/timeframe if mentioned anywhere in the dialogue (e.g. '2026-12-25', 'Next Monday', 'In 1 week'); '' if none mentioned.",
+      ].join("\n"),
+    },
+    {
+      role: "user",
+      content: `Visit Type: ${visitType}\n\nFull Consultation Transcript (Line by Line):\n${lineByLineDialogue}`,
+    },
+  ];
 
-    if (!response.ok) {
-      return buildDeterministicEnglishSoap(dialogues, visitType);
+  const attempts = [
+    { url: `${SARVAM_BASE_URL}/v2/chat/completions`, model: SARVAM_CHAT_MODEL },
+    ...(SARVAM_CHAT_MODEL !== "sarvam-105b-conversations"
+      ? [{ url: `${SARVAM_BASE_URL}/v2/chat/completions`, model: "sarvam-105b-conversations" }]
+      : []),
+    { url: `${SARVAM_BASE_URL}/v1/chat/completions`, model: "sarvam-m" },
+  ];
+
+  for (const attempt of attempts) {
+    try {
+      const response = await fetch(attempt.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "api-subscription-key": apiKey,
+        },
+        body: JSON.stringify({
+          model: attempt.model,
+          temperature: 0.1,
+          max_tokens: 1600,
+          messages,
+        }),
+      });
+
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        console.warn(`Sarvam SOAP (${attempt.model}) HTTP ${response.status}:`, errBody.slice(0, 200));
+        if (response.status === 402 || response.status === 429) break;
+        continue;
+      }
+
+      const data = await response.json();
+      const raw = data?.choices?.[0]?.message?.content || "";
+      const parsed = extractJsonFromModelOutput(raw);
+      if (!parsed) {
+        console.warn(`Sarvam SOAP (${attempt.model}) returned non-JSON content.`);
+        continue;
+      }
+
+      const fallback = buildDeterministicEnglishSoap(dialogues, visitType);
+      return {
+        subjective: String(parsed.subjective ?? fallback.subjective).trim(),
+        objective: String(parsed.objective ?? fallback.objective).trim(),
+        assessment: String(parsed.assessment ?? fallback.assessment).trim(),
+        plan: String(parsed.plan ?? fallback.plan).trim(),
+        patientSummary: String(parsed.patientSummary ?? fallback.patientSummary).trim(),
+        followUpDate: String(parsed.followUpDate ?? fallback.followUpDate ?? "").trim(),
+      };
+    } catch (err) {
+      console.warn(`Sarvam SOAP (${attempt.model}) error:`, err.message);
     }
-
-    const data = await response.json();
-    const raw = data?.choices?.[0]?.message?.content || "";
-    const jsonMatch = raw.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) {
-      return buildDeterministicEnglishSoap(dialogues, visitType);
-    }
-
-    const parsed = JSON.parse(jsonMatch[0]);
-    const fallback = buildDeterministicEnglishSoap(dialogues, visitType);
-
-    return {
-      subjective: String(parsed.subjective ?? fallback.subjective).trim(),
-      objective: String(parsed.objective ?? fallback.objective).trim(),
-      assessment: String(parsed.assessment ?? fallback.assessment).trim(),
-      plan: String(parsed.plan ?? fallback.plan).trim(),
-      patientSummary: String(parsed.patientSummary ?? fallback.patientSummary).trim(),
-      followUpDate: String(parsed.followUpDate ?? fallback.followUpDate ?? "").trim(),
-    };
-  } catch (err) {
-    console.warn("Sarvam SOAP generation fallback used:", err.message);
-    return buildDeterministicEnglishSoap(dialogues, visitType);
   }
+
+  return buildDeterministicEnglishSoap(dialogues, visitType);
 }
 
 module.exports = {

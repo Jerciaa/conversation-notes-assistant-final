@@ -8,6 +8,7 @@ process.env.SARVAM_API_KEY = "test_sarvam_key";
 
 const { createApp } = require("../server");
 const { ensureSampleData } = require("../seed/sampleData");
+const { buildDeterministicEnglishSoap, generateEnglishSoapNote } = require("../services/aiService");
 const Visit = require("../models/Visit");
 
 let mongoServer;
@@ -87,13 +88,20 @@ function installSarvamFetchMock() {
           choices: [
             {
               message: {
-                content: JSON.stringify({
-                  subjective: "Patient reports fever for two days and mild body ache since yesterday.",
-                  objective: "Teleconsultation conducted with Sarvam AI multilingual subtitles.",
-                  assessment: "Acute febrile illness with myalgia.",
-                  plan: "Hydration, antipyretic as advised, monitor temperature, and follow up in 48 hours.",
-                  patientSummary: "Drink plenty of fluids, take fever medicine as directed, and follow up in 48 hours.",
-                }),
+                content:
+                  "<think>Evaluating line-by-line in third-person clinical speech.</think>\n```json\n" +
+                  JSON.stringify({
+                    subjective:
+                      "The patient reports a two-day history of fever and mild body ache since the previous day.",
+                    objective:
+                      "No vital signs or physical examination findings documented during teleconsultation.",
+                    assessment: "Acute febrile illness with myalgia.",
+                    plan: "1. Advised oral hydration and rest.\n2. Follow-up scheduled for 2026-12-25.",
+                    patientSummary:
+                      "Stay hydrated, rest, and return for your follow-up on 2026-12-25.",
+                    followUpDate: "2026-12-25",
+                  }) +
+                  "\n```",
               },
             },
           ],
@@ -525,4 +533,28 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.equal(rejectRes.data.visit.subtitles.length, 0);
   assert.equal(rejectRes.data.visit.dialogueSummary, "");
   assert.equal(rejectRes.data.visit.soapDraft.subjective, "");
+
+  // 11. Verify line-by-line Q&A clinical SOAP evaluation & <think>-wrapped Sarvam JSON parsing
+  const lineByLineSoap = buildDeterministicEnglishSoap(
+    [
+      { speakerRole: "doctor", speakerLabel: "Doctor", englishText: "Do you have shortness of breath?" },
+      { speakerRole: "patient", speakerLabel: "Patient", englishText: "No. I have mild headache since morning." },
+      { speakerRole: "doctor", speakerLabel: "Doctor", englishText: "Take paracetamol 500 mg after food. Come back on 2026-12-28." },
+    ],
+    "Primary Care Follow-up"
+  );
+  assert.match(lineByLineSoap.subjective, /denies shortness of breath/i);
+  assert.match(lineByLineSoap.subjective, /The patient has mild headache since morning/i);
+  assert.match(lineByLineSoap.plan, /1\. Advised the patient to take paracetamol 500 mg after food\./i);
+  assert.equal(lineByLineSoap.followUpDate, "2026-12-28");
+
+  const llmSoap = await generateEnglishSoapNote(
+    [
+      { speakerRole: "doctor", speakerLabel: "Doctor", englishText: "How long have you had fever?" },
+      { speakerRole: "patient", speakerLabel: "Patient", englishText: "Two days." },
+    ],
+    "Primary Care Follow-up"
+  );
+  assert.match(llmSoap.subjective, /The patient reports a two-day history of fever/i);
+  assert.equal(llmSoap.followUpDate, "2026-12-25");
 });

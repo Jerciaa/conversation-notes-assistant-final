@@ -448,6 +448,7 @@ router.post("/:id/soap/generate", async (req, res) => {
             objective: soap.objective,
             assessment: soap.assessment,
             plan: soap.plan,
+            patientSummary: soap.patientSummary,
           },
           ...(soap.followUpDate ? { followUpDate: soap.followUpDate } : {}),
           ...(visit.status === "IN_PROGRESS" ? { status: "PENDING_REVIEW" } : {}),
@@ -498,6 +499,7 @@ router.post("/:id/soap/approve", async (req, res) => {
       objective: objective ?? visit.soapDraft?.objective ?? "",
       assessment: assessment ?? visit.soapDraft?.assessment ?? "",
       plan: plan ?? visit.soapDraft?.plan ?? "",
+      patientSummary: patientSummary ?? visit.soapDraft?.patientSummary ?? "",
     };
 
     const setPayload = {
@@ -566,7 +568,7 @@ router.post("/:id/soap/reject", async (req, res) => {
           lastSpeakerLanguages: { doctor: null, patient: null },
           followUpDate: "",
           followUpNotes: "",
-          soapDraft: { subjective: "", objective: "", assessment: "", plan: "" },
+          soapDraft: { subjective: "", objective: "", assessment: "", plan: "", patientSummary: "" },
           approvedSoap: {
             subjective: "",
             objective: "",
