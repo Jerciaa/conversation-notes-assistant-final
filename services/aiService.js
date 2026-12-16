@@ -346,15 +346,87 @@ async function processConsultationTurn({
 
 function extractFollowUpFromText(text = "") {
   if (!text || typeof text !== "string") return "";
+
   const isoMatch = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
   if (isoMatch) return isoMatch[1];
-  const phraseMatch = text.match(
-    /\b(?:follow[\s-]?up|next\s+(?:visit|consultation|appointment)|review|return)\s+(?:in|after|on)\s+([a-zA-Z0-9,\s-]{2,28})/i
+
+  const slashDateMatch = text.match(/\b(\d{1,2}[/-]\d{1,2}[/-]20\d{2})\b/);
+  if (slashDateMatch) return slashDateMatch[1];
+
+  const monthDateMatch = text.match(
+    /\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\s+20\d{2})?|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*20\d{2})?)\b/i
   );
-  if (phraseMatch) {
-    return phraseMatch[1].replace(/[.;].*$/, "").trim();
+  if (monthDateMatch) return monthDateMatch[1].trim();
+
+  const appointmentMatch = text.match(
+    /\b(?:follow[\s-]?up|next\s+(?:visit|consultation|appointment)|come\s+back|visit\s+again|review|return)\s+(?:in|after|on|around)?\s*([a-zA-Z0-9,\s-]{2,30})/i
+  );
+  if (appointmentMatch) {
+    return appointmentMatch[1].replace(/[.;?!].*$/, "").trim();
   }
+
+  const relativeMatch = text.match(
+    /\b(tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month))\b/i
+  );
+  if (relativeMatch) return relativeMatch[1].trim();
+
   return "";
+}
+
+function splitCleanSentences(text = "") {
+  return String(text || "")
+    .split(/(?<=[.?!])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter(
+      (s) =>
+        !/^(?:hello|hi|hey|good\s+(?:morning|afternoon|evening)|okay|ok|yes|no|yeah|sure|thank\s+you|thanks|bye|goodbye)[.!,\s]*$/i.test(
+          s
+        )
+    );
+}
+
+function convertPatientSentenceToThirdPerson(sentence) {
+  let s = sentence
+    .replace(/^(?:hello|hi|hey|doctor|dr\.?)[,\s]+/i, "")
+    .replace(/\bI\s+have\s+been\s+having\b/gi, "the patient has been experiencing")
+    .replace(/\bI've\s+been\s+having\b/gi, "the patient has been experiencing")
+    .replace(/\bI\s+have\b/gi, "the patient has")
+    .replace(/\bI've\b/gi, "the patient has")
+    .replace(/\bI\s+am\b/gi, "the patient is")
+    .replace(/\bI'm\b/gi, "the patient is")
+    .replace(/\bI\s+was\b/gi, "the patient was")
+    .replace(/\bI\s+feel\b/gi, "the patient feels")
+    .replace(/\bI\b/gi, "the patient")
+    .replace(/\bmy\b/gi, "their")
+    .replace(/\bme\b/gi, "the patient")
+    .trim();
+
+  if (!s) return "";
+  s = s.charAt(0).toLowerCase() + s.slice(1);
+  if (!/^the patient\b/i.test(s)) {
+    s = `The patient reports that ${s}`;
+  } else {
+    s = `The patient ${s.slice("the patient".length).trim()}`;
+  }
+  return /[.?!]$/.test(s) ? s : `${s}.`;
+}
+
+function convertDoctorInstructionToThirdPerson(sentence) {
+  const trimmed = sentence.trim();
+  if (!trimmed || trimmed.endsWith("?")) return "";
+  if (/^(?:how\s+are\s+you|what\s+brings\s+you|tell\s+me)/i.test(trimmed)) return "";
+
+  let s = trimmed
+    .replace(/^(?:please\s+|kindly\s+|you\s+should\s+|you\s+can\s+|you\s+need\s+to\s+|make\s+sure\s+to\s+)/i, "")
+    .replace(/\byour\b/gi, "their")
+    .replace(/\byou\b/gi, "the patient")
+    .trim();
+
+  if (!s) return "";
+  s = s.charAt(0).toLowerCase() + s.slice(1);
+  const formatted = `Advised the patient to ${s}`;
+  return /[.?!]$/.test(formatted) ? formatted : `${formatted}.`;
 }
 
 function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care Follow-up") {
@@ -370,15 +442,43 @@ function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care
   const doctorText = doctorTurns.join(" ");
   const patientText = patientTurns.join(" ");
 
-  const subjective = patientText;
-  const objectiveMatch = doctorText.match(
-    /[^.?!]*\b(?:bp|blood pressure|temp(?:erature)?|pulse|spo2|heart rate|exam|vitals|reading|mg\/dl|fever of)\b[^.?!]*[.?!]?/gi
-  );
-  const objective = objectiveMatch ? objectiveMatch.join(" ").trim() : "";
-  const assessment = patientText ? `Reported: ${patientText}` : "";
-  const plan = doctorText;
-  const patientSummary = doctorText;
-  const followUpDate = extractFollowUpFromText(doctorText);
+  const patientSentences = splitCleanSentences(patientText).filter((s) => !s.endsWith("?"));
+  const subjective = patientSentences.map(convertPatientSentenceToThirdPerson).filter(Boolean).join(" ");
+
+  const objectiveRegex =
+    /\b(?:bp|blood pressure|temp(?:erature)?|pulse|spo2|heart rate|respiratory|exam(?:ination)?|vitals|reading|mg\/dl|fever of|\d{2,3}\s*\/\s*\d{2,3}|\d{2,3}\.\d\s*°?[fc])\b/i;
+  const doctorSentences = splitCleanSentences(doctorText);
+  const objectiveSentences = doctorSentences.filter((s) => objectiveRegex.test(s) && !s.endsWith("?"));
+  const objective = objectiveSentences
+    .map((s) => {
+      const cleaned = s.replace(/\byour\b/gi, "the patient's").replace(/\byou\b/gi, "the patient").trim();
+      return /[.?!]$/.test(cleaned) ? cleaned : `${cleaned}.`;
+    })
+    .join(" ");
+
+  const diagnosisRegex = /\b(?:diagnos|suspect|likely|consistent with|appears to be|acute|viral|infection|hypertension|gastritis|migraine)\b/i;
+  const doctorAssessment = doctorSentences.filter((s) => diagnosisRegex.test(s) && !s.endsWith("?"));
+  const assessment =
+    doctorAssessment.length > 0
+      ? doctorAssessment
+          .map((s) => s.replace(/\byour\b/gi, "the patient's").replace(/\byou\b/gi, "the patient"))
+          .join(" ")
+      : subjective
+      ? `Clinical evaluation based on the patient's reported presentation (${visitType}).`
+      : "";
+
+  const planSentences = doctorSentences
+    .filter((s) => !objectiveRegex.test(s) && !diagnosisRegex.test(s))
+    .map(convertDoctorInstructionToThirdPerson)
+    .filter(Boolean);
+  const plan = planSentences.join(" ");
+
+  const patientSummary = doctorSentences
+    .filter((s) => !s.endsWith("?"))
+    .join(" ")
+    .trim();
+
+  const followUpDate = extractFollowUpFromText(`${doctorText} ${patientText}`);
 
   return {
     subjective,
@@ -391,8 +491,8 @@ function buildDeterministicEnglishSoap(dialogues = [], visitType = "Primary Care
 }
 
 /**
- * Generates structured English SOAP note strictly from what Doctor & Patient stated
- * (no invented extra bullet points), using Sarvam AI Chat Completions when available.
+ * Generates structured third-person medical English SOAP note strictly from what Doctor & Patient stated
+ * (no raw dialogue quotes and no invented extra points), using Sarvam AI Chat Completions when available.
  */
 async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care Follow-up") {
   if (!Array.isArray(dialogues) || dialogues.length === 0) {
@@ -425,12 +525,12 @@ async function generateEnglishSoapNote(dialogues = [], visitType = "Primary Care
       body: JSON.stringify({
         model: SARVAM_CHAT_MODEL,
         temperature: 0.1,
-        max_tokens: 650,
+        max_tokens: 700,
         messages: [
           {
             role: "system",
             content:
-              "You are a clinical scribe. Organize ONLY what the Doctor and Patient explicitly said in English into a valid JSON object with exact keys: subjective, objective, assessment, plan, patientSummary, followUpDate. STRICT RULES: Do NOT add extra bullet points, extra advice, or diagnoses that were not spoken. Keep the Doctor's exact notes/instructions in plan/assessment/objective as stated. Leave any unmentioned field as ''.",
+              "You are a professional medical clinical scribe. Convert the consultation dialogue into a formal, concise English medical SOAP note written STRICTLY in THIRD-PERSON REPORTED SPEECH (never quote first-person 'I' or second-person 'you' dialogue or conversational greetings/questions). Return valid JSON ONLY with exact keys: subjective, objective, assessment, plan, patientSummary, followUpDate. RULES: (1) subjective: third-person medical summary of symptoms and history reported by the patient (e.g., 'The patient reports...'). (2) objective: third-person clinical vitals/observations stated by the clinician; '' if none stated. (3) assessment: concise third-person clinical assessment strictly from what was discussed; do NOT invent unstated diagnoses. (4) plan: third-person clinical management/medications/instructions ordered by the clinician (e.g., 'The patient was advised to...'); do NOT invent extra bullet points or unstated advice. (5) patientSummary: clear English summary of instructions for the patient. (6) followUpDate: extract any mentioned next appointment or follow-up date/timeframe (e.g., '2026-12-22', 'Next Monday', 'In 1 week'); '' if none mentioned.",
           },
           {
             role: "user",

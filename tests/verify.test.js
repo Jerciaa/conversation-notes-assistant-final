@@ -285,7 +285,7 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   assert.equal(grantRes.status, 200);
   assert.equal(grantRes.data.visit.consentStatus, "GRANTED");
 
-  // Turn 1: Doctor speaks English -> automatic English soapDraft updates immediately without extra filler points
+  // Turn 1: Doctor speaks English -> questions alone are not added as fake treatment plans
   const turn1 = await api(
     `/api/visits/${visitId}/text-turn`,
     {
@@ -296,7 +296,7 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
   );
   assert.equal(turn1.status, 200);
   assert.equal(turn1.data.turn.detectedLanguage, "en-IN");
-  assert.equal(turn1.data.visit.soapDraft.plan, "What brings you in today?");
+  assert.equal(turn1.data.visit.soapDraft.plan, "");
 
   // Turn 2: Patient sends audio in Hindi -> Sarvam STT detects hi-IN autonomously (new Patient paragraph)
   const audioForm = new FormData();
@@ -356,14 +356,24 @@ test("Full clinical consultation flow: auth, WebRTC signaling, Sarvam AI multi-l
     /I also have mild body ache since yesterday/
   );
 
-  // Doctor interrupts/speaks -> starts paragraph 3 (Doctor), then Patient replies -> starts paragraph 4 (Patient)
+  // Doctor interrupts/speaks with medication & next appointment date -> third-person medical SOAP + followUpDate extracted
   const docTurn2 = await api(
     `/api/visits/${visitId}/text-turn`,
-    { method: "POST", body: JSON.stringify({ text: "Please stay hydrated.", speakerRole: "doctor" }) },
+    {
+      method: "POST",
+      body: JSON.stringify({
+        text: "Please stay hydrated and return for your next appointment on 2026-12-25.",
+        speakerRole: "doctor",
+      }),
+    },
     doctorToken
   );
   assert.equal(docTurn2.status, 200);
   assert.equal(docTurn2.data.visit.subtitles.length, 3);
+  assert.equal(docTurn2.data.visit.followUpDate, "2026-12-25");
+  assert.match(docTurn2.data.visit.soapDraft.subjective, /The patient/i);
+  assert.match(docTurn2.data.visit.soapDraft.plan, /Advised the patient to/i);
+  assert.doesNotMatch(docTurn2.data.visit.soapDraft.subjective, /\bI have\b/i);
 
   const patTurn3 = await api(
     `/api/patient-portal/visits/${visitId}/text-turn`,

@@ -7,7 +7,7 @@ const {
   translateTextWithSarvam,
 } = require("./aiService");
 
-const lastSoapLlmRunAt = new Map();
+const pendingSoapTimers = new Map();
 
 function formatRoleDialogueSummary(dialogues = []) {
   return dialogues
@@ -27,19 +27,23 @@ function formatTranscript(dialogues = []) {
     .join("\n");
 }
 
-function refreshSoapDraftInBackground(visitId, dialogues, visitType) {
+function refreshSoapDraftInBackground(visitId, visitType) {
   const key = String(visitId);
-  const now = Date.now();
-  const prev = lastSoapLlmRunAt.get(key) || 0;
-  // Throttle LLM SOAP polish to at most once per 12s per visit to preserve Sarvam API quota
-  if (now - prev < 12000) {
-    return;
+  if (pendingSoapTimers.has(key)) {
+    clearTimeout(pendingSoapTimers.get(key));
   }
-  lastSoapLlmRunAt.set(key, now);
 
-  generateEnglishSoapNote(dialogues, visitType)
-    .then((soap) =>
-      Visit.findOneAndUpdate(
+  // Trailing debounce (1.8s) ensures the latest complete conversation always receives
+  // professional third-person Sarvam LLM SOAP synthesis without spamming intermediate chunks
+  const timer = setTimeout(async () => {
+    pendingSoapTimers.delete(key);
+    try {
+      const latestVisit = await Visit.findById(visitId);
+      if (!latestVisit || latestVisit.consentStatus !== "GRANTED" || !latestVisit.dialogues?.length) {
+        return;
+      }
+      const soap = await generateEnglishSoapNote(latestVisit.dialogues, visitType);
+      await Visit.findOneAndUpdate(
         { _id: visitId, consentStatus: "GRANTED" },
         {
           $set: {
@@ -52,11 +56,14 @@ function refreshSoapDraftInBackground(visitId, dialogues, visitType) {
             ...(soap.followUpDate ? { followUpDate: soap.followUpDate } : {}),
           },
         }
-      )
-    )
-    .catch((err) => {
+      );
+    } catch (err) {
       console.warn("Background SOAP draft refresh warning:", err.message);
-    });
+    }
+  }, 1800);
+
+  timer.unref?.();
+  pendingSoapTimers.set(key, timer);
 }
 
 function buildMergedTranslations(prevSub, turn, mergedEnglish) {
@@ -222,8 +229,8 @@ async function appendTurnToVisit(visit, turn) {
     .populate("doctorId", "name email specialty role")
     .populate("patientId", "name patientCode availabilityStatus age gender");
 
-  // Throttled Sarvam LLM refinement runs asynchronously without blocking subtitles
-  refreshSoapDraftInBackground(visit._id, savedVisit.dialogues, savedVisit.visitType);
+  // Debounced Sarvam LLM third-person SOAP synthesis runs asynchronously without blocking subtitles
+  refreshSoapDraftInBackground(visit._id, savedVisit.visitType);
 
   return updatedVisit;
 }
